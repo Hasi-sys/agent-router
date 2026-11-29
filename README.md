@@ -142,3 +142,50 @@ Security requirements before production use:
 - Never log or expose plaintext API keys.
 - Add auditing for administrator key-rotation events.
 
+## PostgreSQL Database Migrations
+
+Agent Router uses versioned PostgreSQL schema migrations.
+
+### Apply migrations
+
+Configure DATABASE_URL securely before running:
+
+```powershell
+python migrate_postgres.py --database agent_router
+```
+
+### Migration safeguards
+
+- Database target validation
+- Transaction rollback on migration failure
+- Migration checksum validation
+- Concurrent migration protection
+- Previously applied migration detection
+- Nonzero exit code on migration failure
+
+### Backup and Recovery
+
+Create a PostgreSQL custom-format backup using pg_dump.
+
+Validate the backup archive using pg_restore --list.
+
+Restore backups into an isolated database before
+performing production recovery.
+
+Verify restored table counts, record checksums,
+constraints, and migration history.
+
+Store backups securely outside the Git repository.
+Never commit database backups or credentials.
+
+### Verified Recovery Tests
+
+- Empty database restoration
+- Populated database restoration using synthetic records
+- Record integrity across all five database tables
+- Migration history preservation
+- Main database migration execution
+- Repeated migration execution protection
+
+Production-scale recovery testing remains pending.
+
