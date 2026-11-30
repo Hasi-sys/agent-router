@@ -272,3 +272,26 @@ agent_router_fresh_test database.
 - HTTPX2 compatibility review remains pending.
 
 Local verification does not constitute production certification.
+
+### PostgreSQL Migration 003 Recovery Verification
+
+Verified locally on November 30, 2026:
+
+- Migration 003 backup created successfully.
+- Backup archive contains all six database tables.
+- Main database backup restored into an isolated database.
+- All six table row counts and SHA-256 checksums matched.
+- Restored database passed PostgreSQL startup validation.
+- Restored rate limiting accepted three requests and rejected two.
+- Three synthetic rate-limit records were committed.
+- Populated recovery database was backed up and restored.
+- All six table checksums matched after populated restoration.
+- All three rate-limit records and six accumulated request counts recovered.
+- Main application database was not overwritten.
+
+Limitations:
+
+- Recovery verification used local PostgreSQL and small datasets.
+- Production-scale recovery and recovery time objectives remain unverified.
+- The populated migration 003 test specifically verifies rate-limit records.
+- Production backup scheduling and offsite storage remain deployment tasks.
