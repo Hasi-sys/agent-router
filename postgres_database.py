@@ -378,6 +378,7 @@ def validate_postgres_startup() -> None:
         "customer_usage",
         "requests",
         "admin_audit_logs",
+        "customer_rate_limits",
     )
 
     with get_postgres_connection() as connection:
@@ -427,6 +428,11 @@ def validate_postgres_columns(connection) -> None:
         "admin_audit_logs": {
             "id", "action", "customer_id",
             "actor", "created_at",
+        },
+        "customer_rate_limits": {
+            "customer_id",
+            "window_start",
+            "request_count",
         },
     }
 
@@ -492,6 +498,12 @@ def validate_postgres_column_types(connection) -> None:
             "actor": "text",
             "created_at": "text",
         },
+
+        "customer_rate_limits": {
+            "customer_id": "text",
+            "window_start": "bigint",
+            "request_count": "integer",
+        },
     }
 
     rows = connection.execute("""
@@ -529,6 +541,14 @@ def validate_postgres_constraints(connection) -> None:
         ),
         ("requests", "PRIMARY KEY (request_id)"),
         ("admin_audit_logs", "PRIMARY KEY (id)"),
+        (
+            "customer_rate_limits",
+            "PRIMARY KEY (customer_id, window_start)",
+        ),
+        (
+            "customer_rate_limits",
+            "CHECK ((request_count >= 0))",
+        ),
     }
 
     rows = connection.execute("""
@@ -564,8 +584,10 @@ def validate_postgres_permissions(connection) -> None:
         "customer_usage": ("SELECT", "INSERT", "UPDATE"),
         "requests": ("SELECT", "INSERT", "UPDATE"),
         "admin_audit_logs": ("INSERT",),
+        "customer_rate_limits": (
+            "SELECT", "INSERT", "UPDATE", "DELETE"
+        ),
     }
-
     for table, permissions in required_permissions.items():
         for permission in permissions:
             row = connection.execute(
@@ -619,6 +641,12 @@ def validate_postgres_nullability(connection) -> None:
             "request_id", "domain", "need",
             "status", "created_at", "fallback_used",
         },
+
+        "customer_rate_limits": {
+            "customer_id",
+            "window_start",
+            "request_count",
+        },
     }
 
     rows = connection.execute("""
@@ -639,3 +667,39 @@ def validate_postgres_nullability(connection) -> None:
                     f"Missing NOT NULL constraint: "
                     f"{table}.{column}"
                 )
+
+def consume_postgres_rate_limit(
+    connection, customer_id, window_start, request_limit
+):
+    """Atomically consume one request within a rate-limit window."""
+    if request_limit <= 0:
+        return None
+
+    row = connection.execute(
+        """
+        INSERT INTO customer_rate_limits (
+            customer_id, window_start, request_count
+        )
+        VALUES (%s, %s, 1)
+        ON CONFLICT (customer_id, window_start)
+        DO UPDATE SET
+            request_count = customer_rate_limits.request_count + 1
+        WHERE customer_rate_limits.request_count < %s
+        RETURNING request_count
+        """,
+        (customer_id, window_start, request_limit),
+    ).fetchone()
+
+    return row[0] if row else None
+
+def cleanup_postgres_rate_limits(connection, cutoff_timestamp):
+    """Delete expired rate-limit windows."""
+    result = connection.execute(
+        """
+        DELETE FROM customer_rate_limits
+        WHERE window_start < %s
+        """,
+        (cutoff_timestamp,),
+    )
+
+    return result.rowcount

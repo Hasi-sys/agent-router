@@ -2971,7 +2971,7 @@ def test_postgres_startup_rejects_missing_sequence_permission():
     connection = MagicMock()
 
     connection.execute.return_value.fetchone.side_effect = (
-        [(True,)] * 10
+        [(True,)] * 14
         + [("public.admin_audit_logs_id_seq",)]
         + [(False,)]
     )
@@ -3003,3 +3003,325 @@ def test_postgres_schema_rejects_nullable_required_column():
         match=r"Missing NOT NULL constraint: customers\.api_key_hash",
     ):
         validate_postgres_nullability(connection)
+
+def test_security_response_headers():
+    from fastapi.testclient import TestClient
+    from main import app
+
+    with TestClient(app) as security_client:
+        for path, expected_status in [
+            ("/openapi.json", 200),
+            ("/nonexistent-security-test", 404),
+        ]:
+            response = security_client.get(path)
+
+            assert response.status_code == expected_status
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+            assert response.headers["X-Frame-Options"] == "DENY"
+            assert response.headers["Referrer-Policy"] == "no-referrer"
+            assert response.headers["Permissions-Policy"] == (
+                "camera=(), microphone=(), geolocation=()"
+            )
+
+def test_trusted_host_protection():
+    from fastapi.testclient import TestClient
+    from main import app
+
+    with TestClient(app) as security_client:
+        allowed_response = security_client.get(
+            "/openapi.json",
+            headers={"Host": "localhost"},
+        )
+
+        assert allowed_response.status_code == 200
+
+        blocked_response = security_client.get(
+            "/openapi.json",
+            headers={"Host": "malicious.example"},
+        )
+
+        assert blocked_response.status_code == 400
+        assert "Invalid host header" in blocked_response.text
+
+def test_customer_rate_limit_enforced(monkeypatch):
+    import main
+
+    from datetime import datetime, timezone
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 29, 12, 30, 15, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(main, "datetime", FixedDateTime)
+
+    monkeypatch.setattr(main, "RATE_LIMIT_PER_MINUTE", 2)
+
+    customer = main.create_customer("Rate Limit Test")
+    customer_id = customer["customer_id"]
+
+    try:
+        assert main.enforce_customer_rate_limit(customer_id) == 1
+        assert main.enforce_customer_rate_limit(customer_id) == 2
+
+        with pytest.raises(HTTPException) as exc_info:
+            main.enforce_customer_rate_limit(customer_id)
+
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.detail == "Request rate limit exceeded"
+
+        retry_after = int(exc_info.value.headers["Retry-After"])
+        assert 1 <= retry_after <= 60
+
+    finally:
+        main.cursor.execute(
+            "DELETE FROM customer_rate_limits WHERE customer_id = ?",
+            (customer_id,),
+        )
+        main.cursor.execute(
+            "DELETE FROM customers WHERE customer_id = ?",
+            (customer_id,),
+        )
+        main.conn.commit()
+
+def test_customer_rate_limit_isolation(monkeypatch):
+    import main
+    from datetime import datetime, timezone
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 29, 12, 30, 15, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(main, "datetime", FixedDateTime)
+    monkeypatch.setattr(main, "RATE_LIMIT_PER_MINUTE", 1)
+
+    customer_a = main.create_customer("Rate Limit Customer A")
+    customer_b = main.create_customer("Rate Limit Customer B")
+
+    try:
+        assert main.enforce_customer_rate_limit(
+            customer_a["customer_id"]
+        ) == 1
+
+        with pytest.raises(HTTPException) as exc_info:
+            main.enforce_customer_rate_limit(
+                customer_a["customer_id"]
+            )
+
+        assert exc_info.value.status_code == 429
+
+        assert main.enforce_customer_rate_limit(
+            customer_b["customer_id"]
+        ) == 1
+
+    finally:
+        for customer in (customer_a, customer_b):
+            main.cursor.execute(
+                "DELETE FROM customer_rate_limits WHERE customer_id = ?",
+                (customer["customer_id"],),
+            )
+            main.cursor.execute(
+                "DELETE FROM customers WHERE customer_id = ?",
+                (customer["customer_id"],),
+            )
+
+        main.conn.commit()
+
+def test_customer_rate_limit_http_response(monkeypatch):
+    import main
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 29, 12, 30, 15, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(main, "datetime", FixedDateTime)
+    monkeypatch.setattr(main, "RATE_LIMIT_PER_MINUTE", 2)
+
+    customer = main.create_customer("HTTP Rate Limit Test")
+    customer_id = customer["customer_id"]
+    headers = {"x-api-key": customer["api_key"]}
+
+    try:
+        with TestClient(main.app) as rate_client:
+            first = rate_client.get("/requests", headers=headers)
+            second = rate_client.get("/requests", headers=headers)
+            third = rate_client.get("/requests", headers=headers)
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert third.status_code == 429
+        assert third.json()["detail"] == "Request rate limit exceeded"
+        assert third.headers["Retry-After"] == "45"
+
+    finally:
+        main.cursor.execute(
+            "DELETE FROM customer_rate_limits WHERE customer_id = ?",
+            (customer_id,),
+        )
+        main.cursor.execute(
+            "DELETE FROM customers WHERE customer_id = ?",
+            (customer_id,),
+        )
+        main.conn.commit()
+
+def test_sqlite_rate_limit_cleanup():
+    import main
+    import uuid
+
+    customer_id = f"cleanup-test-{uuid.uuid4()}"
+    cutoff = 1795953600
+
+    try:
+        main.consume_sqlite_rate_limit(
+            customer_id, cutoff - 60, 10
+        )
+
+        main.consume_sqlite_rate_limit(
+            customer_id, cutoff, 10
+        )
+
+        main.consume_sqlite_rate_limit(
+            customer_id, cutoff + 60, 10
+        )
+
+        deleted = main.cleanup_sqlite_rate_limits(cutoff)
+
+        assert deleted >= 1
+
+        rows = main.cursor.execute(
+            """
+            SELECT window_start, request_count
+            FROM customer_rate_limits
+            WHERE customer_id = ?
+            ORDER BY window_start
+            """,
+            (customer_id,),
+        ).fetchall()
+
+        assert [tuple(row) for row in rows] == [
+            (cutoff, 1),
+            (cutoff + 60, 1),
+        ]
+
+    finally:
+        main.cursor.execute(
+            "DELETE FROM customer_rate_limits WHERE customer_id = ?",
+            (customer_id,),
+        )
+        main.conn.commit()
+
+def test_rate_limit_cleanup_loop(monkeypatch):
+    import asyncio
+    import main
+    import pytest
+
+    calls = []
+
+    async def fake_sleep(seconds):
+        assert seconds == 3600
+
+        if calls:
+            raise asyncio.CancelledError()
+
+    def fake_cleanup():
+        calls.append("cleanup")
+        return 3
+
+    monkeypatch.setattr(
+        main.asyncio, "sleep", fake_sleep
+    )
+
+    monkeypatch.setattr(
+        main, "cleanup_expired_rate_limits", fake_cleanup
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main.rate_limit_cleanup_loop())
+
+    assert calls == ["cleanup"]
+
+def test_rate_limit_cleanup_graceful_shutdown(monkeypatch):
+    import asyncio
+    import main
+
+    events = []
+
+    async def fake_cleanup_loop():
+        events.append("started")
+
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("cancelled")
+
+    monkeypatch.setattr(
+        main,
+        "rate_limit_cleanup_loop",
+        fake_cleanup_loop,
+    )
+
+    async def verify_lifespan():
+        async with main.lifespan(main.app):
+            await asyncio.sleep(0)
+            assert events == ["started"]
+
+        assert events == ["started", "cancelled"]
+
+    asyncio.run(verify_lifespan())
+
+def test_postgres_required_columns_regression():
+    import pytest
+    from unittest.mock import MagicMock
+    from postgres_database import validate_postgres_columns
+
+    required = {
+        "customers": [
+            "customer_id", "name", "api_key_hash",
+            "monthly_limit", "active", "created_at",
+        ],
+        "customer_usage": [
+            "customer_id", "period", "request_count",
+        ],
+        "requests": [
+            "request_id", "customer_id", "domain",
+            "need", "max_cost", "max_latency_ms",
+            "status", "reason", "provider",
+            "original_provider", "fallback_used",
+            "fallback_reason", "cost", "latency_ms",
+            "result", "created_at",
+        ],
+        "admin_audit_logs": [
+            "id", "action", "customer_id",
+            "actor", "created_at",
+        ],
+        "customer_rate_limits": [
+            "customer_id", "window_start", "request_count",
+        ],
+    }
+
+    rows = [
+        (table, column)
+        for table, columns in required.items()
+        for column in columns
+    ]
+
+    connection = MagicMock()
+    connection.execute.return_value.fetchall.return_value = rows
+
+    validate_postgres_columns(connection)
+
+    for table, column in rows:
+        connection.execute.return_value.fetchall.return_value = [
+            row for row in rows
+            if row != (table, column)
+        ]
+
+        with pytest.raises(
+            RuntimeError,
+            match=f"Missing columns in {table}: {column}",
+        ):
+            validate_postgres_columns(connection)

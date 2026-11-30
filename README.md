@@ -189,3 +189,86 @@ Never commit database backups or credentials.
 
 Production-scale recovery testing remains pending.
 
+
+## Backend Security and Rate Limiting
+
+### Security Controls
+
+- API key authentication and SHA-256 customer key hashing.
+- Constant-time system API key comparison.
+- Customer-level request isolation.
+- Administrative API authorization.
+- Trusted host validation.
+- Security response headers.
+- Atomic customer quota enforcement.
+- Configurable per-customer rate limiting.
+
+### Configuration
+
+AGENT_ROUTER_RATE_LIMIT_PER_MINUTE=60
+
+AGENT_ROUTER_ALLOWED_HOSTS=localhost,127.0.0.1,testserver
+
+Production deployments must configure their actual allowed
+hostnames and enforce HTTPS.
+
+### Rate Limiting
+
+- Default limit: 60 requests per customer per minute.
+- Fixed 60-second request windows.
+- Atomic counters supported by SQLite and PostgreSQL.
+- PostgreSQL counters shared across application workers.
+- Excess requests return HTTP 429.
+- Retry-After header indicates the remaining waiting time.
+- System API keys are exempt from customer rate limits.
+- Unauthenticated traffic requires separate edge protection.
+
+### Automatic Maintenance
+
+Rate-limit records older than 24 hours are eligible for
+automatic deletion. The background cleanup task runs hourly
+while the application is active.
+
+### Database Migration 003
+
+The 003_rate_limits.sql migration introduces:
+
+- customer_rate_limits table.
+- Composite primary key.
+- Nonnegative request count constraint.
+- Window timestamp index.
+- PostgreSQL startup schema validation for the new table.
+
+### Automated Test Isolation
+
+SQLite automated tests use a temporary database instead
+of the normal application database.
+
+PostgreSQL verification scripts must target the dedicated
+agent_router_fresh_test database.
+
+### Verified Local Results
+
+- 120 automated tests passed.
+- Zero failed or skipped tests in the integration-enabled run.
+- PostgreSQL concurrent rate limiting verified.
+- Exactly 5 of 20 simultaneous requests accepted at a limit of 5.
+- All 15 excess requests rejected.
+- Database target safety checks verified.
+- Rate-limit cleanup and transaction rollback verified.
+- Missing required database columns correctly rejected.
+- Dependency compatibility check passed.
+
+### Known Limitations and Pending Validation
+
+- Production deployment and HTTPS configuration remain pending.
+- Production-scale load testing remains pending.
+- Live external provider fallback requires verification.
+- Fixed-window rate limiting permits boundary bursts.
+- Security headers on unhandled server errors require verification.
+- Active database cleanup thread shutdown requires verification.
+- Backup and recovery verification must be repeated for migration 003.
+- Starlette TestClient reports an HTTPX deprecation warning.
+- HTTPX2 compatibility review remains pending.
+
+Local verification does not constitute production certification.

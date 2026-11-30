@@ -1,4 +1,5 @@
-from fastapi import FastAPI, Query, HTTPException, Header, Depends
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi import FastAPI, Query, HTTPException, Header, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -13,7 +14,8 @@ import urllib.error
 import secrets
 import hashlib
 import logging
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, closing
 from database import get_sqlite_connection, ensure_request_columns
 from postgres_database import (
     create_postgres_customer,
@@ -21,6 +23,8 @@ from postgres_database import (
     get_postgres_customer_by_api_key_hash,
     get_postgres_customer_usage,
     consume_postgres_customer_usage,
+    consume_postgres_rate_limit,
+    cleanup_postgres_rate_limits,
     rotate_postgres_customer_api_key,
     insert_postgres_admin_audit_log,
     save_postgres_request,
@@ -61,6 +65,15 @@ HUNTER_API_KEY = os.getenv("HUNTER_API_KEY")
 APOLLO_API_KEY = os.getenv("APOLLO_API_KEY")
 PDL_API_KEY = os.getenv("PDL_API_KEY")
 ROUTER_API_KEY = os.getenv("ROUTER_API_KEY")
+
+RATE_LIMIT_PER_MINUTE = int(
+    os.getenv("AGENT_ROUTER_RATE_LIMIT_PER_MINUTE", "60")
+)
+
+if RATE_LIMIT_PER_MINUTE <= 0:
+    raise ValueError(
+        "AGENT_ROUTER_RATE_LIMIT_PER_MINUTE must be positive"
+    )
 
 def hash_api_key(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
@@ -231,6 +244,88 @@ def consume_customer_usage(customer_id: str, monthly_limit: int) -> int:
 
     return get_customer_usage(customer_id)
 
+def consume_sqlite_rate_limit(
+    customer_id, window_start, request_limit
+):
+    """Atomically consume one SQLite rate-limit request."""
+    if request_limit <= 0:
+        return None
+
+    with closing(get_sqlite_connection(DB_PATH)) as rate_conn, rate_conn:
+        result = rate_conn.execute(
+            """
+            INSERT INTO customer_rate_limits (
+                customer_id, window_start, request_count
+            )
+            VALUES (?, ?, 1)
+            ON CONFLICT (customer_id, window_start)
+            DO UPDATE SET
+                request_count = customer_rate_limits.request_count + 1
+            WHERE customer_rate_limits.request_count < ?
+            RETURNING request_count
+            """,
+            (customer_id, window_start, request_limit),
+        ).fetchone()
+
+        return result[0] if result else None
+
+def cleanup_sqlite_rate_limits(cutoff_timestamp):
+    """Delete expired SQLite rate-limit windows."""
+    with closing(get_sqlite_connection(DB_PATH)) as rate_conn, rate_conn:
+        result = rate_conn.execute(
+            """
+            DELETE FROM customer_rate_limits
+            WHERE window_start < ?
+            """,
+            (cutoff_timestamp,),
+        )
+
+        return result.rowcount
+
+def cleanup_expired_rate_limits():
+    """Remove rate-limit windows older than 24 hours."""
+    now = int(datetime.now(timezone.utc).timestamp())
+    cutoff_timestamp = ((now // 60) * 60) - 86400
+
+    if DB_ENGINE == "postgres":
+        with get_postgres_connection() as pg_conn:
+            return cleanup_postgres_rate_limits(
+                pg_conn,
+                cutoff_timestamp,
+            )
+
+    return cleanup_sqlite_rate_limits(cutoff_timestamp)
+
+def enforce_customer_rate_limit(customer_id: str) -> int:
+    """Enforce the configured per-customer request limit."""
+    now = int(datetime.now(timezone.utc).timestamp())
+    window_start = (now // 60) * 60
+    retry_after = 60 - (now % 60)
+
+    if DB_ENGINE == "postgres":
+        with get_postgres_connection() as pg_conn:
+            count = consume_postgres_rate_limit(
+                pg_conn,
+                customer_id,
+                window_start,
+                RATE_LIMIT_PER_MINUTE,
+            )
+    else:
+        count = consume_sqlite_rate_limit(
+            customer_id,
+            window_start,
+            RATE_LIMIT_PER_MINUTE,
+        )
+
+    if count is None:
+        raise HTTPException(
+            status_code=429,
+            detail="Request rate limit exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    return count
+
 def verify_api_key(x_api_key: str = Header(None)):
     if not x_api_key:
         raise HTTPException(
@@ -268,6 +363,8 @@ def verify_api_key(x_api_key: str = Header(None)):
             status_code=401,
             detail="Invalid or missing API key"
         )
+
+    enforce_customer_rate_limit(customer[0])
 
     return {
         "type": "customer",
@@ -315,6 +412,21 @@ if DB_ENGINE == "sqlite":
     """)
 
     cursor.execute("""
+    CREATE TABLE IF NOT EXISTS customer_rate_limits (
+        customer_id TEXT NOT NULL,
+        window_start INTEGER NOT NULL,
+        request_count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (customer_id, window_start),
+        CHECK (request_count >= 0)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_customer_rate_limits_window
+    ON customer_rate_limits (window_start)
+    """)
+
+    cursor.execute("""
     CREATE TABLE IF NOT EXISTS requests (
         request_id TEXT PRIMARY KEY,
         domain TEXT,
@@ -338,6 +450,24 @@ if DB_ENGINE == "sqlite":
 
     ensure_request_columns(conn)
 
+async def rate_limit_cleanup_loop():
+    """Periodically remove expired rate-limit records."""
+    while True:
+        await asyncio.sleep(3600)
+
+        try:
+            deleted = await asyncio.to_thread(
+                cleanup_expired_rate_limits
+            )
+
+            logger.info(
+                "Rate limit cleanup removed %s records",
+                deleted,
+            )
+
+        except Exception:
+            logger.error("Rate limit cleanup failed")
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if DB_ENGINE == "postgres":
@@ -351,10 +481,49 @@ async def lifespan(app: FastAPI):
 
         logger.info("PostgreSQL startup validation passed")
 
-    yield
+    cleanup_task = asyncio.create_task(
+        rate_limit_cleanup_loop()
+    )
 
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
 
 app = FastAPI(lifespan=lifespan)
+
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv(
+        "AGENT_ROUTER_ALLOWED_HOSTS",
+        "localhost,127.0.0.1,testserver"
+    ).split(",")
+    if host.strip()
+]
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=ALLOWED_HOSTS,
+    www_redirect=False,
+)
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=()"
+    )
+
+    return response
 
 class EnrichmentRequest(BaseModel):
     domain: str = Field(..., examples=["stripe.com"])
@@ -1137,7 +1306,7 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
             except Exception:
                 return provider_unavailable_response(
                     log_entry,
-                    failed_provider,
+                    live_fallback,
                     original_provider,
                     "provider_unavailable",
                 )
