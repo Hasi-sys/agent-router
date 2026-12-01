@@ -183,6 +183,7 @@ def save_postgres_request(connection, entry: dict) -> None:
             fallback_reason,
             cost,
             latency_ms,
+            actual_provider_latency_ms,
             result,
             created_at
         )
@@ -190,7 +191,7 @@ def save_postgres_request(connection, entry: dict) -> None:
             %s, %s, %s, %s,
             %s, %s, %s, %s,
             %s, %s, %s, %s,
-            %s, %s, %s, %s
+            %s, %s, %s, %s, %s
         )
         ON CONFLICT (request_id) DO UPDATE SET
             domain = excluded.domain,
@@ -205,6 +206,7 @@ def save_postgres_request(connection, entry: dict) -> None:
             fallback_reason = excluded.fallback_reason,
             cost = excluded.cost,
             latency_ms = excluded.latency_ms,
+            actual_provider_latency_ms = excluded.actual_provider_latency_ms,
             result = excluded.result
         WHERE requests.customer_id
             IS NOT DISTINCT FROM excluded.customer_id
@@ -224,6 +226,7 @@ def save_postgres_request(connection, entry: dict) -> None:
             entry.get("fallback_reason"),
             entry.get("cost"),
             entry.get("latency_ms"),
+            entry.get("actual_provider_latency_ms"),
             json.dumps(entry.get("result")),
             entry.get("created_at"),
         ),
@@ -249,7 +252,8 @@ POSTGRES_REQUEST_COLUMNS = """
     cost,
     latency_ms,
     result,
-    created_at
+    created_at,
+    actual_provider_latency_ms
 """
 
 
@@ -423,6 +427,7 @@ def validate_postgres_columns(connection) -> None:
             "status", "reason", "provider",
             "original_provider", "fallback_used",
             "fallback_reason", "cost", "latency_ms",
+            "actual_provider_latency_ms",
             "result", "created_at",
         },
         "admin_audit_logs": {
@@ -488,6 +493,7 @@ def validate_postgres_column_types(connection) -> None:
             "fallback_reason": "text",
             "cost": "double precision",
             "latency_ms": "integer",
+            "actual_provider_latency_ms": "integer",
             "result": "text",
             "created_at": "text",
         },

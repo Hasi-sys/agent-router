@@ -337,3 +337,36 @@ Limitations:
 - IP rate limiting is process-local; distributed enforcement remains pending.
 - Production deployment and production-scale reliability remain unverified.
 - One Starlette TestClient dependency deprecation warning remains under review.
+
+## Provider Latency Protection
+
+Agent Router supports:
+
+- Cumulative estimated latency budgeting across provider attempts.
+- Dynamic network timeouts based on remaining latency budget.
+- Rejection of provider results exceeding the latency budget.
+- Prevention of fallback attempts after budget exhaustion.
+- Estimated cost accounting for attempted providers.
+- Actual provider execution latency measurement.
+- SQLite and PostgreSQL latency persistence.
+- Actual latency retrieval through request history endpoints.
+
+### Latency Fields
+
+- `max_latency_ms`: Customer-defined latency budget.
+- `latency_ms`: Estimated provider latency.
+- `actual_provider_latency_ms`: Measured execution latency.
+
+PostgreSQL migration 004 adds measured latency storage.
+Historical records retain NULL for previously unmeasured latency.
+
+Network timeouts do not guarantee absolute execution deadlines.
+Provider costs remain estimates rather than actual invoices.
+
+### Verification
+
+- 158 automated tests passed.
+- Zero failed or skipped tests.
+- PostgreSQL integration testing enabled.
+- Migration 004 applied to local and test databases.
+- SQLite and PostgreSQL latency persistence verified.

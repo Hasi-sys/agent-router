@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi import FastAPI, Query, HTTPException, Header, Depends, Request
 from fastapi.responses import JSONResponse
@@ -563,6 +564,7 @@ if DB_ENGINE == "sqlite":
         fallback_reason TEXT,
         cost REAL,
         latency_ms INTEGER,
+        actual_provider_latency_ms INTEGER CHECK (actual_provider_latency_ms >= 0),
         result TEXT,
         created_at TEXT
     )
@@ -571,6 +573,21 @@ if DB_ENGINE == "sqlite":
     conn.commit()
 
     ensure_request_columns(conn)
+
+    request_columns = {
+        row[1]
+        for row in conn.execute(
+            "PRAGMA table_info(requests)"
+        ).fetchall()
+    }
+
+    if "actual_provider_latency_ms" not in request_columns:
+        conn.execute(
+            "ALTER TABLE requests "
+            "ADD COLUMN actual_provider_latency_ms INTEGER "
+            "CHECK (actual_provider_latency_ms >= 0)"
+        )
+        conn.commit()
 
 async def rate_limit_cleanup_loop():
     """Periodically remove expired rate-limit records."""
@@ -739,7 +756,7 @@ def choose_provider(need: list[str]):
     else:
         return "pdl"
 
-def call_hunter(domain: str):
+def call_hunter(domain: str, timeout_seconds: float = 10.0):
 
     if not HUNTER_API_KEY:
         raise ValueError("HUNTER_API_KEY is not configured")
@@ -752,7 +769,7 @@ def call_hunter(domain: str):
     url = f"https://api.hunter.io/v2/domain-search?{params}"
 
     try:
-        with urllib.request.urlopen(url, timeout=10) as response:
+        with urllib.request.urlopen(url, timeout=timeout_seconds) as response:
             data = json.loads(response.read().decode("utf-8"))
 
     except urllib.error.HTTPError as e:
@@ -809,7 +826,7 @@ def call_hunter(domain: str):
         "contacts": contacts
     }
 
-def call_apollo(domain: str):
+def call_apollo(domain: str, timeout_seconds: float = 10.0):
     if not APOLLO_API_KEY:
         raise ValueError("APOLLO_API_KEY is not configured")
 
@@ -832,7 +849,7 @@ def call_apollo(domain: str):
     try:
         with urllib.request.urlopen(
             request_obj,
-            timeout=10,
+            timeout=timeout_seconds,
         ) as response:
             data = json.loads(
                 response.read().decode("utf-8")
@@ -884,7 +901,7 @@ def call_apollo(domain: str):
         }
     }
 
-def call_pdl(domain: str):
+def call_pdl(domain: str, timeout_seconds: float = 10.0):
     if not PDL_API_KEY:
         raise ValueError("PDL_API_KEY is not configured")
 
@@ -904,7 +921,7 @@ def call_pdl(domain: str):
     )
 
     try:
-        with urllib.request.urlopen(request_obj, timeout=10) as response:
+        with urllib.request.urlopen(request_obj, timeout=timeout_seconds) as response:
             data = json.loads(response.read().decode("utf-8"))
 
     except urllib.error.HTTPError as e:
@@ -926,17 +943,88 @@ def call_pdl(domain: str):
         "employee_count": data.get("employee_count")
     }
 
+provider_timeout_context = ContextVar(
+    "provider_timeout_context",
+    default=None
+)
+
+
 def execute_live_provider(provider: str, domain: str):
-    if provider == "hunter":
-        return call_hunter(domain)
+    provider_function = {
+        "hunter": call_hunter,
+        "apollo": call_apollo,
+        "pdl": call_pdl,
+    }.get(provider)
 
-    if provider == "apollo":
-        return call_apollo(domain)
+    if provider_function is None:
+        raise ValueError(f"Unknown provider: {provider}")
 
-    if provider == "pdl":
-        return call_pdl(domain)
+    timeout_seconds = provider_timeout_context.get()
 
-    raise ValueError(f"Unknown provider: {provider}")
+    if timeout_seconds is None:
+        return provider_function(domain)
+
+    return provider_function(
+        domain,
+        timeout_seconds=timeout_seconds
+    )
+
+
+def execute_provider_with_budget(
+    provider: str,
+    domain: str,
+    log_entry: dict,
+    max_latency_ms: int | None,
+):
+    attempted_providers = log_entry.setdefault(
+        "_attempted_providers", []
+    )
+
+    timeout_seconds = None
+
+    if max_latency_ms is not None:
+        elapsed_ms = get_actual_provider_latency_ms(log_entry)
+        remaining_ms = max_latency_ms - elapsed_ms
+
+        if remaining_ms <= 0:
+            raise TimeoutError(
+                "Provider latency budget exhausted"
+            )
+
+        timeout_seconds = min(10.0, remaining_ms / 1000)
+
+    token = provider_timeout_context.set(timeout_seconds)
+
+    try:
+        attempted_providers.append(provider)
+
+        result = execute_live_provider(provider, domain)
+
+        if (
+            max_latency_ms is not None
+            and get_actual_provider_latency_ms(log_entry)
+            > max_latency_ms
+        ):
+            raise TimeoutError(
+                "Provider exceeded latency budget"
+            )
+
+        return result
+
+    finally:
+        provider_timeout_context.reset(token)
+
+def get_actual_provider_latency_ms(log_entry: dict) -> int:
+    """Measure elapsed provider execution time in milliseconds."""
+    started_ns = log_entry.get("_provider_started_ns")
+
+    if started_ns is None:
+        return 0
+
+    elapsed_ns = time.perf_counter_ns() - started_ns
+
+    return (max(0, elapsed_ns) + 999999) // 1000000
+
 
 def provider_unavailable_response(
     log_entry: dict,
@@ -945,6 +1033,14 @@ def provider_unavailable_response(
     fallback_reason,
     attempted_cost: float = 0.0,
 ):
+    if "_attempted_providers" in log_entry:
+
+        if log_entry["_attempted_providers"]:
+            provider = log_entry["_attempted_providers"][-1]
+        attempted_cost = calculate_attempt_cost(
+            log_entry["_attempted_providers"]
+        )
+
     log_entry.update({
         "status": "error",
         "reason": "provider_unavailable",
@@ -954,6 +1050,7 @@ def provider_unavailable_response(
         "fallback_reason": fallback_reason,
         "cost": attempted_cost,
         "latency_ms": None,
+        "actual_provider_latency_ms": get_actual_provider_latency_ms(log_entry),
         "result": None,
     })
 
@@ -973,8 +1070,12 @@ def provider_unavailable_response(
             "provider": provider,
             "reason": "provider_unavailable",
             "cost": attempted_cost,
+            "actual_provider_latency_ms": log_entry["actual_provider_latency_ms"],
         },
     )
+
+
+
 
 def is_vp_sales_title(position) -> bool:
     """Identify VP-level sales job titles."""
@@ -1083,6 +1184,34 @@ def can_attempt_provider(
 def get_mock_latency(provider: str):
     return PROVIDER_CONFIG.get(provider, {}).get("latency_ms", 1800)
 
+def calculate_attempt_latency(
+    attempted_providers: list[str],
+) -> int:
+    """Calculate cumulative estimated provider latency."""
+    return sum(
+        PROVIDER_CONFIG[provider]["latency_ms"]
+        for provider in attempted_providers
+    )
+
+
+def can_attempt_provider_latency(
+    provider: str,
+    attempted_providers: list[str],
+    max_latency_ms: int | None,
+) -> bool:
+    """Check whether another attempt fits the estimated latency budget."""
+    if provider not in PROVIDER_CONFIG:
+        return False
+
+    if max_latency_ms is None:
+        return True
+
+    projected_latency = calculate_attempt_latency(
+        attempted_providers + [provider]
+    )
+
+    return projected_latency <= max_latency_ms
+
 def provider_supports(provider: str, need: list[str]):
     capabilities = PROVIDER_CONFIG.get(provider, {}).get("capabilities", [])
     return all(item in capabilities for item in need)
@@ -1156,11 +1285,12 @@ def save_request_to_db(entry: dict):
             fallback_reason,
             cost,
             latency_ms,
+            actual_provider_latency_ms,
             result,
             created_at
         )
 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
         ON CONFLICT(request_id) DO UPDATE SET
             domain = excluded.domain,
@@ -1175,6 +1305,7 @@ def save_request_to_db(entry: dict):
             fallback_reason = excluded.fallback_reason,
             cost = excluded.cost,
             latency_ms = excluded.latency_ms,
+            actual_provider_latency_ms = excluded.actual_provider_latency_ms,
             result = excluded.result
         WHERE requests.customer_id IS excluded.customer_id
 
@@ -1194,6 +1325,7 @@ def save_request_to_db(entry: dict):
             entry.get("fallback_reason"),
             entry.get("cost"),
             entry.get("latency_ms"),
+            entry.get("actual_provider_latency_ms"),
             json.dumps(entry.get("result")),
             entry.get("created_at")
         )
@@ -1476,9 +1608,11 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
         cost = get_mock_cost(provider)
         latency_ms = get_mock_latency(provider)
 
+    log_entry["_provider_started_ns"] = time.perf_counter_ns()
+
     if provider == "hunter":
         try:
-            result = execute_live_provider(provider, request.domain)
+            result = execute_provider_with_budget(provider, request.domain, log_entry, request.max_latency_ms)
 
         except Exception:
             live_fallback = get_live_fallback_provider(
@@ -1502,13 +1636,13 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
 
             if provider == "apollo":
                 try:
-                    result = execute_live_provider(provider, request.domain)
+                    result = execute_provider_with_budget(provider, request.domain, log_entry, request.max_latency_ms)
                 except Exception:
                     if get_live_fallback_provider(provider, request.need) == "pdl":
                         provider = "pdl"
                         fallback_reason = "provider_unavailable"
                         try:
-                            result = execute_live_provider(provider, request.domain)
+                            result = execute_provider_with_budget(provider, request.domain, log_entry, request.max_latency_ms)
                         except Exception:
                             return JSONResponse(
                                 status_code=502,
@@ -1554,7 +1688,7 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
         cost = calculate_attempt_cost(attempted_providers)
 
         try:
-            result = execute_live_provider(provider, request.domain)
+            result = execute_provider_with_budget(provider, request.domain, log_entry, request.max_latency_ms)
 
             if provider == "apollo":
                 organization = (
@@ -1605,14 +1739,27 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
                     attempted_cost=cost,
                 )
 
+            if not can_attempt_provider_latency(
+                live_fallback,
+                attempted_providers,
+                request.max_latency_ms,
+            ):
+                return provider_unavailable_response(
+                    log_entry,
+                    failed_provider,
+                    original_provider,
+                    "provider_unavailable",
+                    attempted_cost=cost,
+                )
+
             attempted_providers.append(live_fallback)
             cost = calculate_attempt_cost(attempted_providers)
+            latency_ms = calculate_attempt_latency(
+                attempted_providers
+            )
 
             try:
-                fallback_result = execute_live_provider(
-                    live_fallback,
-                    request.domain,
-                )
+                fallback_result = execute_provider_with_budget(live_fallback, request.domain, log_entry, request.max_latency_ms)
 
                 if live_fallback == "pdl":
                     if (
@@ -1672,6 +1819,10 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
             attempted_cost=cost,
         )
 
+    actual_provider_latency_ms = get_actual_provider_latency_ms(
+        log_entry
+    )
+
     response_status = "mock" if result.get("mock") is True else "success"
 
     log_entry.update({
@@ -1682,6 +1833,7 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
         "fallback_reason": fallback_reason,
         "cost": cost,
         "latency_ms": latency_ms,
+        "actual_provider_latency_ms": actual_provider_latency_ms,
         "result": result
     })
 
@@ -1700,6 +1852,7 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
             "result": result,
             "cost": cost,
             "latency_ms": latency_ms,
+            "actual_provider_latency_ms": actual_provider_latency_ms,
             "status": response_status
     }
 @app.get(
@@ -1738,7 +1891,8 @@ def get_requests(
                 cost,
                 latency_ms,
                 result,
-                created_at
+                created_at,
+                actual_provider_latency_ms
             FROM requests
             WHERE (? = 'system' OR customer_id = ?)
             ORDER BY created_at DESC
@@ -1767,7 +1921,8 @@ def get_requests(
             "cost": row[11],
             "latency_ms": row[12],
             "result": json.loads(row[13]) if row[13] else None,
-            "created_at": row[14]
+            "created_at": row[14],
+        "actual_provider_latency_ms": row[15]
         }
         for row in rows
     ]
@@ -1803,7 +1958,8 @@ def get_request(
                 cost,
                 latency_ms,
                 result,
-                created_at
+                created_at,
+                actual_provider_latency_ms
             FROM requests
             WHERE request_id = ?
             AND (? = 'system' OR customer_id = ?)
@@ -1836,7 +1992,8 @@ def get_request(
         "cost": row[11],
         "latency_ms": row[12],
         "result": json.loads(row[13]) if row[13] else None,
-        "created_at": row[14]
+        "created_at": row[14],
+        "actual_provider_latency_ms": row[15]
     }
 
 @app.get("/health")

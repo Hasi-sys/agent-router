@@ -86,7 +86,7 @@ def test_enrich_latency_fallback(monkeypatch):
     monkeypatch.setattr(
         main,
         "call_apollo",
-        lambda domain: {
+        lambda domain, timeout_seconds=10.0: {
             "organization": {
                 "name": "Fallback Company",
                 "domain": domain,
@@ -121,7 +121,7 @@ def test_enrich_cost_fallback(monkeypatch):
     monkeypatch.setattr(
         main,
         "call_apollo",
-        lambda domain: {
+        lambda domain, timeout_seconds=10.0: {
             "organization": {
                 "name": "Fallback Company",
                 "domain": domain,
@@ -369,7 +369,7 @@ def test_enrich_uses_live_apollo(monkeypatch):
 
     called = {"apollo": False}
 
-    def fake_call_apollo(domain):
+    def fake_call_apollo(domain, timeout_seconds=10.0):
         called["apollo"] = True
         return {
             "organization": {
@@ -404,7 +404,7 @@ def test_pdl_falls_back_to_live_apollo(monkeypatch):
 
     monkeypatch.setattr(main, "APOLLO_API_KEY", "apollo-test-key")
 
-    def fake_apollo(domain):
+    def fake_apollo(domain, timeout_seconds=10.0):
         return {
             "organization": {
                 "name": "Fallback Company",
@@ -558,7 +558,7 @@ def test_enrich_uses_live_pdl(monkeypatch):
 
     called = {"pdl": False}
 
-    def fake_call_pdl(domain):
+    def fake_call_pdl(domain, timeout_seconds=10.0):
         called["pdl"] = True
         return {
             "employee_count": 1234
@@ -590,10 +590,10 @@ def test_pdl_and_apollo_both_fail(monkeypatch):
     monkeypatch.setattr(main, "PDL_API_KEY", "pdl-test-key")
     monkeypatch.setattr(main, "APOLLO_API_KEY", "apollo-test-key")
 
-    def fake_pdl(domain):
+    def fake_pdl(domain, timeout_seconds=10.0):
         raise RuntimeError("Simulated PDL outage")
 
-    def fake_apollo(domain):
+    def fake_apollo(domain, timeout_seconds=10.0):
         raise RuntimeError("Simulated Apollo outage")
 
     monkeypatch.setattr(main, "call_pdl", fake_pdl)
@@ -821,7 +821,7 @@ def test_enrich_customer_quota_returns_429(monkeypatch):
         monkeypatch.setattr(
             main,
             "call_hunter",
-            lambda domain: {"data": {"domain": domain}},
+            lambda domain, timeout_seconds=10.0: {"data": {"domain": domain}},
         )
 
         headers = {"x-api-key": customer["api_key"]}
@@ -855,7 +855,7 @@ def test_system_api_key_not_subject_to_customer_quota(monkeypatch):
     monkeypatch.setattr(
         main,
         "call_hunter",
-        lambda domain: {"data": {"domain": domain}},
+        lambda domain, timeout_seconds=10.0: {"data": {"domain": domain}},
     )
 
     headers = {"x-api-key": "system-unlimited-test-key"}
@@ -909,7 +909,7 @@ def test_apollo_missing_organization_returns_502(monkeypatch):
     monkeypatch.setattr(
         main,
         "call_apollo",
-        lambda domain: {"organization": None},
+        lambda domain, timeout_seconds=10.0: {"organization": None},
     )
 
     response = client.post(
@@ -933,7 +933,7 @@ def test_apollo_missing_employee_count_returns_502(monkeypatch):
     monkeypatch.setattr(
         main,
         "call_apollo",
-        lambda domain: {
+        lambda domain, timeout_seconds=10.0: {
             "organization": {
                 "name": "Example Inc",
                 "employee_count": None,
@@ -965,7 +965,7 @@ def test_apollo_live_routing_success(monkeypatch):
     monkeypatch.setattr(
         main,
         "call_apollo",
-        lambda domain: {
+        lambda domain, timeout_seconds=10.0: {
             "organization": {
                 "name": "Example Inc",
                 "employee_count": 125,
@@ -1000,7 +1000,7 @@ def test_apollo_outage_never_uses_mock(monkeypatch):
         main, "choose_provider", lambda need: "apollo"
     )
 
-    def failing_apollo(domain):
+    def failing_apollo(domain, timeout_seconds=10.0):
         raise RuntimeError("Simulated Apollo outage")
 
     monkeypatch.setattr(main, "call_apollo", failing_apollo)
@@ -2492,6 +2492,7 @@ def test_save_postgres_request():
         "status": "success",
         "provider": "apollo",
         "fallback_used": False,
+        "actual_provider_latency_ms": 350,
         "result": {"employee_count": 100},
         "created_at": "2026-11-25T20:00:00+00:00",
     }
@@ -2502,13 +2503,15 @@ def test_save_postgres_request():
 
     assert "ON CONFLICT" in sql
     assert "IS NOT DISTINCT FROM" in sql
-    assert len(params) == 16
+    assert len(params) == 17
+    assert sql.count("%s") == 17
     assert params[0] == "test-request-001"
     assert params[1] == "customer-001"
     assert params[3] == json.dumps(["employee_count"])
     assert params[10] == 0
-    assert params[14] == json.dumps({"employee_count": 100})
-    assert params[15] == entry["created_at"]
+    assert params[14] == 350
+    assert params[15] == json.dumps({"employee_count": 100})
+    assert params[16] == entry["created_at"]
 
     connection.commit.assert_not_called()
 
@@ -3259,6 +3262,7 @@ def test_postgres_required_columns_regression():
             "status", "reason", "provider",
             "original_provider", "fallback_used",
             "fallback_reason", "cost", "latency_ms",
+            "actual_provider_latency_ms",
             "result", "created_at",
         ],
         "admin_audit_logs": [
@@ -4884,3 +4888,438 @@ def test_postgres_api_cost_persistence(monkeypatch):
             ).fetchone()[0]
 
             assert remaining == 0
+
+def test_cumulative_provider_latency():
+    from main import calculate_attempt_latency
+
+    assert calculate_attempt_latency([]) == 0
+    assert calculate_attempt_latency(["apollo"]) == 800
+    assert calculate_attempt_latency(["hunter"]) == 1200
+    assert calculate_attempt_latency(["pdl"]) == 1800
+    assert calculate_attempt_latency(["apollo", "pdl"]) == 2600
+    assert calculate_attempt_latency(["pdl", "apollo"]) == 2600
+    assert calculate_attempt_latency(["apollo", "apollo"]) == 1600
+
+
+def test_cumulative_provider_latency_budget():
+    from main import can_attempt_provider_latency
+
+    assert can_attempt_provider_latency("apollo", [], 800)
+    assert not can_attempt_provider_latency("apollo", [], 799)
+
+    assert can_attempt_provider_latency("pdl", ["apollo"], 2600)
+    assert not can_attempt_provider_latency("pdl", ["apollo"], 2599)
+
+    assert can_attempt_provider_latency("apollo", ["pdl"], 2600)
+    assert not can_attempt_provider_latency("apollo", ["pdl"], 2599)
+
+    assert can_attempt_provider_latency("pdl", ["apollo"], None)
+    assert not can_attempt_provider_latency("unknown", [], None)
+    assert not can_attempt_provider_latency("apollo", [], 0)
+
+def test_cumulative_fallback_latency_enforcement(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    for primary, fallback, primary_cost in [
+        ("apollo", "pdl", 0.03),
+        ("pdl", "apollo", 0.08),
+    ]:
+        attempted = []
+
+        monkeypatch.setattr(
+            main, "choose_provider",
+            lambda need: primary
+        )
+
+        def fake_execute(provider, domain):
+            attempted.append(provider)
+
+            if provider == primary:
+                raise RuntimeError("Simulated provider failure")
+
+            if provider == "apollo":
+                return {
+                    "organization": {
+                        "employee_count": 100
+                    }
+                }
+
+            return {"employee_count": 100}
+
+        monkeypatch.setattr(
+            main, "execute_live_provider", fake_execute
+        )
+
+        with TestClient(main.app) as client:
+            response = client.post(
+                "/enrich",
+                headers={"x-api-key": main.ROUTER_API_KEY},
+                json={
+                    "domain": "example.com",
+                    "need": ["employee_count"],
+                    "max_cost": 0.11,
+                    "max_latency_ms": 2599
+                }
+            )
+
+            assert response.status_code == 502
+            assert attempted == [primary]
+            assert response.json()["cost"] == primary_cost
+
+            attempted.clear()
+
+            response = client.post(
+                "/enrich",
+                headers={"x-api-key": main.ROUTER_API_KEY},
+                json={
+                    "domain": "example.com",
+                    "need": ["employee_count"],
+                    "max_cost": 0.11,
+                    "max_latency_ms": 2600
+                }
+            )
+
+            assert response.status_code == 200
+            assert attempted == [primary, fallback]
+            assert response.json()["cost"] == 0.11
+            assert response.json()["latency_ms"] == 2600
+
+def test_actual_provider_latency_measurement(monkeypatch):
+    import main
+
+    clock = [1_000_000_000]
+
+    monkeypatch.setattr(
+        main.time,
+        "perf_counter_ns",
+        lambda: clock[0]
+    )
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    for scenario, expected_status, expected_latency in [
+        ("success", 200, 600),
+        ("fallback_success", 200, 1000),
+        ("double_failure", 502, 1000),
+        ("unavailable", 502, 0),
+    ]:
+        monkeypatch.setattr(
+            main, "is_live_provider",
+            lambda provider: scenario != "unavailable"
+        )
+
+        def fake_execute(provider, domain):
+            if provider == "apollo":
+                clock[0] += 600_000_000
+
+                if scenario != "success":
+                    raise RuntimeError("Simulated failure")
+
+                return {
+                    "organization": {
+                        "employee_count": 100
+                    }
+                }
+
+            clock[0] += 400_000_000
+
+            if scenario == "double_failure":
+                raise RuntimeError("Simulated failure")
+
+            return {"employee_count": 100}
+
+        monkeypatch.setattr(
+            main, "execute_live_provider", fake_execute
+        )
+
+        with TestClient(main.app) as client:
+            response = client.post(
+                "/enrich",
+                headers={"x-api-key": main.ROUTER_API_KEY},
+                json={
+                    "domain": "example.com",
+                    "need": ["employee_count"],
+                    "max_cost": 0.11
+                }
+            )
+
+        assert response.status_code == expected_status
+        assert (
+            response.json()["actual_provider_latency_ms"]
+            == expected_latency
+        )
+
+def test_provider_timeout_budget(monkeypatch):
+    import main
+    import pytest
+
+    clock = [1_800_000_000]
+    captured = []
+
+    monkeypatch.setattr(
+        main.time,
+        "perf_counter_ns",
+        lambda: clock[0]
+    )
+
+    def fake_provider(domain, timeout_seconds=10.0):
+        captured.append(timeout_seconds)
+        return {"employee_count": 100}
+
+    for provider in ("hunter", "apollo", "pdl"):
+        monkeypatch.setattr(
+            main,
+            f"call_{provider}",
+            fake_provider
+        )
+
+    log_entry = {
+        "_provider_started_ns": 1_000_000_000
+    }
+
+    for provider in ("hunter", "apollo", "pdl"):
+        main.execute_provider_with_budget(
+            provider,
+            "example.com",
+            log_entry,
+            3000
+        )
+
+        assert captured[-1] == 2.2
+        assert main.provider_timeout_context.get() is None
+
+    main.execute_provider_with_budget(
+        "apollo", "example.com", log_entry, 15000
+    )
+
+    assert captured[-1] == 10.0
+
+    main.execute_provider_with_budget(
+        "apollo", "example.com", log_entry, None
+    )
+
+    assert captured[-1] == 10.0
+
+    previous_count = len(captured)
+
+    with pytest.raises(TimeoutError):
+        main.execute_provider_with_budget(
+            "apollo", "example.com", log_entry, 800
+        )
+
+    assert len(captured) == previous_count
+
+def test_expired_latency_budget_cost_protection(monkeypatch):
+    import main
+
+    clock = [1_000_000_000]
+
+    monkeypatch.setattr(
+        main.time,
+        "perf_counter_ns",
+        lambda: clock[0]
+    )
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    scenarios = [
+        (2600, True, 0, 502, 0.03, ["apollo"]),
+        (2700, False, 0, 502, 0.03, ["apollo"]),
+        (800, True, 1800, 200, 0.11, ["apollo", "pdl"]),
+        (800, True, 1900, 502, 0.11, ["apollo", "pdl"]),
+    ]
+
+    for (
+        primary_ms,
+        primary_fails,
+        fallback_ms,
+        expected_status,
+        expected_cost,
+        expected_attempts,
+    ) in scenarios:
+
+        attempted = []
+
+        def fake_execute(provider, domain):
+            attempted.append(provider)
+
+            if provider == "apollo":
+                clock[0] += primary_ms * 1_000_000
+
+                if primary_fails:
+                    raise RuntimeError("Simulated provider failure")
+
+                return {
+                    "organization": {
+                        "employee_count": 100
+                    }
+                }
+
+            clock[0] += fallback_ms * 1_000_000
+
+            return {"employee_count": 100}
+
+        monkeypatch.setattr(
+            main, "execute_live_provider", fake_execute
+        )
+
+        with TestClient(main.app) as client:
+            response = client.post(
+                "/enrich",
+                headers={"x-api-key": main.ROUTER_API_KEY},
+                json={
+                    "domain": "example.com",
+                    "need": ["employee_count"],
+                    "max_cost": 0.11,
+                    "max_latency_ms": 2600
+                }
+            )
+
+        assert response.status_code == expected_status
+        assert response.json()["cost"] == expected_cost
+        assert attempted == expected_attempts
+
+        assert (
+            response.json()["actual_provider_latency_ms"]
+            == primary_ms + fallback_ms
+        )
+
+import pytest
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "postgres"])
+def test_actual_latency_database_persistence(monkeypatch, engine):
+    import os
+    import uuid
+    import main
+    from contextlib import nullcontext
+
+    if engine == "postgres":
+        if os.getenv("RUN_POSTGRES_INTEGRATION") != "1":
+            pytest.skip("PostgreSQL integration not enabled")
+
+        with main.get_postgres_connection() as connection:
+            assert connection.execute(
+                "SELECT current_database()"
+            ).fetchone()[0] == "agent_router_fresh_test"
+
+    monkeypatch.setattr(main, "DB_ENGINE", engine)
+
+    monkeypatch.setattr(
+        main, "choose_provider", lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    clock = [1_000_000_000]
+
+    monkeypatch.setattr(
+        main.time, "perf_counter_ns", lambda: clock[0]
+    )
+
+    placeholder = "%s" if engine == "postgres" else "?"
+
+    def database():
+        if engine == "postgres":
+            return main.get_postgres_connection()
+        return nullcontext(main.conn)
+
+    headers = {"x-api-key": main.ROUTER_API_KEY}
+
+    with TestClient(main.app) as client:
+        for elapsed, expected_status in [(600, 200), (2600, 502)]:
+            domain = f"latency-{uuid.uuid4().hex}.example.com"
+            attempts = []
+
+            def fake_execute(provider, domain):
+                attempts.append(provider)
+                clock[0] += elapsed * 1_000_000
+
+                if expected_status == 502:
+                    raise RuntimeError("Simulated provider failure")
+
+                return {
+                    "organization": {
+                        "employee_count": 100
+                    }
+                }
+
+            monkeypatch.setattr(
+                main, "execute_live_provider", fake_execute
+            )
+
+            try:
+                response = client.post(
+                    "/enrich",
+                    headers=headers,
+                    json={
+                        "domain": domain,
+                        "need": ["employee_count"],
+                        "max_cost": 0.11,
+                        "max_latency_ms": 2600,
+                    }
+                )
+
+                assert response.status_code == expected_status
+                assert response.json()[
+                    "actual_provider_latency_ms"
+                ] == elapsed
+
+                assert attempts == ["apollo"]
+
+                with database() as connection:
+                    row = connection.execute(
+                        f"""
+                        SELECT request_id,
+                               actual_provider_latency_ms,
+                               provider,
+                               fallback_used,
+                               cost
+                        FROM requests
+                        WHERE domain = {placeholder}
+                        """,
+                        (domain,)
+                    ).fetchone()
+
+                assert row is not None
+                assert row[1] == elapsed
+                assert row[2] == "apollo"
+                assert not row[3]
+                assert float(row[4]) == pytest.approx(0.03)
+
+                history = client.get(
+                    f"/requests/{row[0]}",
+                    headers=headers
+                )
+
+                assert history.status_code == 200
+                assert history.json()[
+                    "actual_provider_latency_ms"
+                ] == elapsed
+
+            finally:
+                with database() as connection:
+                    connection.execute(
+                        f"DELETE FROM requests WHERE domain = {placeholder}",
+                        (domain,)
+                    )
+                    connection.commit()
