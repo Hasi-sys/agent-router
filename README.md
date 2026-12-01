@@ -295,3 +295,45 @@ Limitations:
 - Production-scale recovery and recovery time objectives remain unverified.
 - The populated migration 003 test specifically verifies rate-limit records.
 - Production backup scheduling and offsite storage remain deployment tasks.
+
+## Backend Security, Reliability and Cost Accounting
+
+### Production safeguards
+- Production environment configuration validation.
+- PostgreSQL required in production mode.
+- Explicit trusted-host configuration.
+- HTTP security headers and sanitized internal error responses.
+- Customer-level rate limiting and per-process IP rate limiting.
+- PostgreSQL connection and cleanup timeouts.
+- Graceful shutdown of background cleanup operations.
+
+### Provider reliability
+- Validated employee-count responses from Apollo and PDL.
+- Verified-email filtering for Hunter responses.
+- VP-level sales title identification.
+- Independent executive identification without exposing unverified email addresses.
+- Production rejection of explicitly marked mock provider results.
+
+### Provider cost accounting
+- Cumulative estimated costs across attempted providers.
+- Budget checks before fallback execution.
+- Zero attempted cost when no provider is called.
+- Estimated attempted costs preserved on provider failures.
+- Durable cost persistence in SQLite and PostgreSQL.
+
+### Verification completed on December 1, 2026
+- 150 pytest tests passed with PostgreSQL integration enabled.
+- Zero failed or skipped tests in that run.
+- PostgreSQL cost persistence verified through separate database connections.
+- Successful fallback API integration verified using simulated providers.
+- Temporary verification records removed.
+- Python compilation and Git whitespace checks passed.
+
+### Known limitations
+- Configured provider costs are estimates, not reconciled provider invoices.
+- Cumulative latency enforcement remains pending.
+- Live PDL integration remains unverified.
+- Additional PostgreSQL failure-path and customer-authenticated integration coverage is required.
+- IP rate limiting is process-local; distributed enforcement remains pending.
+- Production deployment and production-scale reliability remain unverified.
+- One Starlette TestClient dependency deprecation warning remains under review.

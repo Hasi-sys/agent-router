@@ -9,6 +9,7 @@ _test_directory = tempfile.TemporaryDirectory(
     prefix="agent_router_tests_"
 )
 
+os.environ["AGENT_ROUTER_ENV"] = "testing"
 os.environ["AGENT_ROUTER_DB_ENGINE"] = "sqlite"
 
 os.environ["AGENT_ROUTER_DB"] = str(

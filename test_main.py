@@ -2041,39 +2041,6 @@ def test_postgres_rejects_inactive_customer_api_key(monkeypatch):
         pg_conn, main.hash_api_key("inactive-postgres-key")
     )
 
-def test_postgres_rejects_inactive_customer_api_key(monkeypatch):
-    from unittest.mock import MagicMock
-    from fastapi import HTTPException
-    import pytest
-    import main
-
-    pg_conn = MagicMock()
-    pg_context = MagicMock()
-    pg_context.__enter__.return_value = pg_conn
-
-    fake_connection = MagicMock(return_value=pg_context)
-    fake_lookup = MagicMock(
-        return_value=("customer-123", "Inactive Customer", 1000, 0)
-    )
-
-    monkeypatch.setattr(main, "DB_ENGINE", "postgres")
-    monkeypatch.setattr(main, "ROUTER_API_KEY", None)
-    monkeypatch.setattr(
-        main, "get_postgres_connection", fake_connection
-    )
-    monkeypatch.setattr(
-        main, "get_postgres_customer_by_api_key_hash", fake_lookup
-    )
-
-    with pytest.raises(HTTPException) as exc_info:
-        main.verify_api_key("inactive-postgres-key")
-
-    assert exc_info.value.status_code == 401
-
-    fake_lookup.assert_called_once_with(
-        pg_conn, main.hash_api_key("inactive-postgres-key")
-    )
-
 def test_postgres_customer_usage_lookup():
     from unittest.mock import MagicMock
     from postgres_database import get_postgres_customer_usage
@@ -3325,3 +3292,1595 @@ def test_postgres_required_columns_regression():
             match=f"Missing columns in {table}: {column}",
         ):
             validate_postgres_columns(connection)
+
+def test_security_headers_on_unhandled_error(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    async def failing_endpoint():
+        raise RuntimeError("Synthetic internal error")
+
+    monkeypatch.setattr(
+        main.app.router,
+        "routes",
+        list(main.app.router.routes),
+    )
+
+    main.app.add_api_route(
+        "/__test_internal_error",
+        failing_endpoint,
+        methods=["GET"],
+    )
+
+    with TestClient(
+        main.app,
+        raise_server_exceptions=False,
+    ) as client:
+        response = client.get("/__test_internal_error")
+
+    assert response.status_code == 500
+    assert response.headers.get(
+        "X-Content-Type-Options"
+    ) == "nosniff"
+    assert response.headers.get(
+        "X-Frame-Options"
+    ) == "DENY"
+    assert response.headers.get(
+        "Referrer-Policy"
+    ) == "no-referrer"
+    assert response.headers.get(
+        "Permissions-Policy"
+    ) == "camera=(), microphone=(), geolocation=()"
+
+    assert "Synthetic internal error" not in response.text
+
+def test_shutdown_waits_for_active_cleanup(monkeypatch):
+    import asyncio
+    import threading
+    import main
+    import pytest
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    async def fake_sleep(seconds):
+        assert seconds == 3600
+
+    def fake_cleanup():
+        started.set()
+
+        if not release.wait(timeout=5):
+            raise RuntimeError("Test cleanup timed out")
+
+        finished.set()
+        return 1
+
+    monkeypatch.setattr(
+        main.asyncio, "sleep", fake_sleep
+    )
+    monkeypatch.setattr(
+        main, "cleanup_expired_rate_limits", fake_cleanup
+    )
+
+    async def verify_shutdown():
+        task = asyncio.create_task(
+            main.rate_limit_cleanup_loop()
+        )
+
+        try:
+            assert await asyncio.to_thread(
+                started.wait, 3
+            )
+
+            task.cancel()
+
+            done, pending = await asyncio.wait(
+                {task}, timeout=0.05
+            )
+
+            assert task in pending
+            assert not finished.is_set()
+
+            release.set()
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=3)
+
+            assert finished.is_set()
+
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(
+                    task, return_exceptions=True
+                )
+
+    asyncio.run(verify_shutdown())
+
+def test_ip_rate_limit_enforcement(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "IP_RATE_LIMIT_PER_MINUTE", 3
+    )
+
+    monkeypatch.setattr(
+        main, "ip_rate_limit_records", {}
+    )
+
+    monkeypatch.setattr(
+        main.time, "monotonic", lambda: 6015.0
+    )
+
+    client_ip = "192.0.2.10"
+
+    for _ in range(3):
+        allowed, retry_after = (
+            main.consume_ip_rate_limit(client_ip)
+        )
+
+        assert allowed is True
+        assert retry_after == 45
+
+    allowed, retry_after = (
+        main.consume_ip_rate_limit(client_ip)
+    )
+
+    assert allowed is False
+    assert retry_after == 45
+
+def test_ip_rate_limit_isolation_and_reset(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "IP_RATE_LIMIT_PER_MINUTE", 2
+    )
+
+    monkeypatch.setattr(
+        main, "ip_rate_limit_records", {}
+    )
+
+    clock = [6015.0]
+
+    monkeypatch.setattr(
+        main.time, "monotonic", lambda: clock[0]
+    )
+
+    ip_a = "192.0.2.10"
+    ip_b = "192.0.2.20"
+
+    assert main.consume_ip_rate_limit(ip_a)[0] is True
+    assert main.consume_ip_rate_limit(ip_a)[0] is True
+    assert main.consume_ip_rate_limit(ip_a)[0] is False
+
+    assert main.consume_ip_rate_limit(ip_b)[0] is True
+
+    clock[0] = 6060.0
+
+    assert main.consume_ip_rate_limit(ip_a) == (True, 60)
+    assert main.consume_ip_rate_limit(ip_b) == (True, 60)
+
+def test_ip_rate_limit_concurrency(monkeypatch):
+    import main
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setattr(
+        main, "IP_RATE_LIMIT_PER_MINUTE", 5
+    )
+
+    monkeypatch.setattr(
+        main, "ip_rate_limit_records", {}
+    )
+
+    monkeypatch.setattr(
+        main.time, "monotonic", lambda: 6015.0
+    )
+
+    client_ip = "192.0.2.30"
+    barrier = Barrier(20)
+
+    def send_request():
+        barrier.wait(timeout=5)
+        return main.consume_ip_rate_limit(client_ip)[0]
+
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        futures = [
+            executor.submit(send_request)
+            for _ in range(20)
+        ]
+
+        results = [
+            future.result(timeout=10)
+            for future in futures
+        ]
+
+    assert results.count(True) == 5
+    assert results.count(False) == 15
+
+    assert main.ip_rate_limit_records[client_ip][1] == 5
+
+def test_ip_rate_limit_memory_protection(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "IP_RATE_LIMIT_MAX_ENTRIES", 3
+    )
+
+    monkeypatch.setattr(
+        main, "IP_RATE_LIMIT_PER_MINUTE", 5
+    )
+
+    monkeypatch.setattr(
+        main, "ip_rate_limit_records", {}
+    )
+
+    clock = [6015.0]
+
+    monkeypatch.setattr(
+        main.time, "monotonic", lambda: clock[0]
+    )
+
+    for i in range(1, 4):
+        assert main.consume_ip_rate_limit(
+            f"192.0.2.{i}"
+        )[0] is True
+
+    assert len(main.ip_rate_limit_records) == 3
+
+    assert main.consume_ip_rate_limit(
+        "192.0.2.4"
+    )[0] is False
+
+    assert len(main.ip_rate_limit_records) == 3
+
+    assert main.consume_ip_rate_limit(
+        "192.0.2.1"
+    )[0] is True
+
+    clock[0] = 6060.0
+
+    assert main.consume_ip_rate_limit(
+        "192.0.2.4"
+    )[0] is True
+
+    assert len(main.ip_rate_limit_records) == 1
+    assert "192.0.2.4" in main.ip_rate_limit_records
+
+def test_ip_rate_limit_http_rejection(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        main, "IP_RATE_LIMIT_PER_MINUTE", 2
+    )
+
+    monkeypatch.setattr(
+        main, "ip_rate_limit_records", {}
+    )
+
+    with TestClient(main.app) as client:
+        first = client.get("/requests")
+        second = client.get("/requests")
+
+        third = client.get(
+            "/requests",
+            headers={"X-Forwarded-For": "192.0.2.50"}
+        )
+
+    assert first.status_code == 401
+    assert second.status_code == 401
+    assert third.status_code == 429
+
+    assert third.json()["detail"] == (
+        "IP request rate limit exceeded"
+    )
+
+    assert 1 <= int(third.headers["Retry-After"]) <= 60
+
+    assert third.headers["X-Content-Type-Options"] == "nosniff"
+    assert third.headers["X-Frame-Options"] == "DENY"
+
+def test_production_configuration():
+    import os
+    import sys
+    import secrets
+    import subprocess
+
+    base_env = os.environ.copy()
+
+    base_env.update({
+        "AGENT_ROUTER_ENV": "production",
+        "AGENT_ROUTER_DB_ENGINE": "postgres",
+        "DATABASE_URL": "postgresql://localhost/test",
+        "ROUTER_API_KEY": secrets.token_urlsafe(32),
+        "AGENT_ROUTER_ALLOWED_HOSTS": "api.example.com",
+    })
+
+    cases = [
+        (
+            {"AGENT_ROUTER_DB_ENGINE": "sqlite"},
+            "Production requires PostgreSQL",
+        ),
+        (
+            {"DATABASE_URL": ""},
+            "Production requires DATABASE_URL",
+        ),
+        (
+            {"ROUTER_API_KEY": "weak-key"},
+            "Production requires a ROUTER_API_KEY",
+        ),
+        (
+            {"ROUTER_API_KEY": ""},
+            "Production requires a ROUTER_API_KEY",
+        ),
+        (
+            {"AGENT_ROUTER_ALLOWED_HOSTS": "*"},
+            "Production requires explicit non-development allowed hosts",
+        ),
+        (
+            {"AGENT_ROUTER_ALLOWED_HOSTS": "localhost"},
+            "Production requires explicit non-development allowed hosts",
+        ),
+        (
+            {"AGENT_ROUTER_ALLOWED_HOSTS": ""},
+            "Production requires explicit allowed hosts",
+        ),
+        (
+            {"AGENT_ROUTER_ALLOWED_HOSTS": ",,,"},
+            "Production allowed hosts cannot be empty",
+        ),
+    ]
+
+    for overrides, expected_error in cases:
+        env = base_env.copy()
+        env.update(overrides)
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import main"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+        assert result.returncode != 0
+        assert expected_error in result.stderr
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import main"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+def test_production_rejects_mock_provider_result(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "APP_ENV", "production")
+    monkeypatch.setattr(main, "choose_provider", lambda need: "apollo")
+    monkeypatch.setattr(main, "is_live_provider", lambda provider: True)
+
+    monkeypatch.setattr(
+        main,
+        "execute_live_provider",
+        lambda provider, domain: {
+            "organization": {
+                "employee_count": 100
+            },
+            "mock": True
+        }
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"]
+            }
+        )
+
+    assert response.status_code == 502
+    assert response.json()["reason"] == "provider_unavailable"
+
+def test_employee_count_validation():
+    import main
+
+    valid_counts = [0, 1, 100, 9400, 1000000]
+
+    invalid_counts = [
+        None,
+        -1,
+        -100,
+        True,
+        False,
+        "100",
+        "",
+        100.5,
+        100.0,
+        [],
+        {},
+    ]
+
+    for value in valid_counts:
+        assert main.is_valid_employee_count(value), repr(value)
+
+    for value in invalid_counts:
+        assert not main.is_valid_employee_count(value), repr(value)
+
+def test_invalid_primary_employee_count(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "get_live_fallback_provider",
+        lambda *args: None
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: True
+    )
+
+    with TestClient(main.app) as client:
+        for provider in ["apollo", "pdl"]:
+            monkeypatch.setattr(
+                main, "choose_provider",
+                lambda need: provider
+            )
+
+            for value in [None, -1, True, "100", 100.5]:
+                result = (
+                    {"organization": {"employee_count": value}}
+                    if provider == "apollo"
+                    else {"employee_count": value}
+                )
+
+                monkeypatch.setattr(
+                    main, "execute_live_provider",
+                    lambda *args: result
+                )
+
+                response = client.post(
+                    "/enrich",
+                    headers={"x-api-key": main.ROUTER_API_KEY},
+                    json={
+                        "domain": "example.com",
+                        "need": ["employee_count"]
+                    }
+                )
+
+                assert response.status_code == 502
+                assert response.json()["reason"] == "provider_unavailable"
+
+def test_invalid_fallback_employee_count(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: True
+    )
+
+    with TestClient(main.app) as client:
+        for primary, fallback in [
+            ("apollo", "pdl"),
+            ("pdl", "apollo"),
+        ]:
+            monkeypatch.setattr(
+                main, "choose_provider",
+                lambda need: primary
+            )
+
+            monkeypatch.setattr(
+                main, "get_live_fallback_provider",
+                lambda *args: fallback
+            )
+
+            for value in [None, -1, True, "100", 100.5]:
+
+                def fake_provider(provider, domain):
+                    if provider == primary:
+                        raise RuntimeError("Provider unavailable")
+
+                    if provider == "apollo":
+                        return {
+                            "organization": {
+                                "employee_count": value
+                            }
+                        }
+
+                    return {"employee_count": value}
+
+                monkeypatch.setattr(
+                    main,
+                    "execute_live_provider",
+                    fake_provider
+                )
+
+                response = client.post(
+                    "/enrich",
+                    headers={"x-api-key": main.ROUTER_API_KEY},
+                    json={
+                        "domain": "example.com",
+                        "need": ["employee_count"]
+                    }
+                )
+
+                assert response.status_code == 502
+                assert response.json()["reason"] == "provider_unavailable"
+
+def test_hunter_verified_email_filter(monkeypatch):
+    import main
+    import json
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(
+        main, "HUNTER_API_KEY", "test-key"
+    )
+
+    payload = {
+        "data": {
+            "domain": "example.com",
+            "organization": "Example",
+            "emails": [
+                {
+                    "value": "valid@example.com",
+                    "verification": {"status": "valid"}
+                },
+                {
+                    "value": "unknown@example.com",
+                    "verification": {"status": "unknown"}
+                },
+                {
+                    "value": "invalid@example.com",
+                    "verification": {"status": "invalid"}
+                },
+                {
+                    "value": "acceptall@example.com",
+                    "verification": {"status": "accept_all"}
+                },
+                {
+                    "value": "unverified@example.com"
+                },
+                {
+                    "value": "",
+                    "verification": {"status": "valid"}
+                },
+                {
+                    "value": None,
+                    "verification": {"status": "valid"}
+                },
+                None
+            ]
+        }
+    }
+
+    mock_response = MagicMock()
+    mock_response.read.return_value = (
+        json.dumps(payload).encode("utf-8")
+    )
+
+    mock_connection = MagicMock()
+    mock_connection.__enter__.return_value = mock_response
+
+    monkeypatch.setattr(
+        main.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: mock_connection
+    )
+
+    result = main.call_hunter("example.com")
+
+    emails = result["verified_emails"]
+
+    assert len(emails) == 1
+    assert emails[0]["email"] == "valid@example.com"
+    assert emails[0]["verification"]["status"] == "valid"
+
+def test_vp_sales_title_accuracy(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "hunter"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: True
+    )
+
+    valid_titles = [
+        "Vice President of Sales",
+        "VP of Sales",
+        "Senior Vice President of Sales",
+        "SVP of Sales",
+        "EVP of Sales",
+        "VP Sales",
+    ]
+
+    invalid_titles = [
+        "Sales Manager",
+        "Sales Representative",
+        "VP of Marketing",
+        "Revenue Analyst",
+        "Commercial Manager",
+        "Sales Director",
+        "Account Executive",
+        None,
+        "",
+    ]
+
+    people = [
+        {
+            "email": f"person{i}@example.com",
+            "position": title,
+            "verification": {"status": "valid"}
+        }
+        for i, title in enumerate(
+            valid_titles + invalid_titles
+        )
+    ]
+
+    monkeypatch.setattr(
+        main,
+        "execute_live_provider",
+        lambda *args: {
+            "domain": "example.com",
+            "verified_emails": people
+        }
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["vp_sales"]
+            }
+        )
+
+    assert response.status_code == 200
+
+    result = response.json()["result"]
+
+    returned_titles = [
+        person["position"]
+        for person in result["vp_sales"]
+    ]
+
+    assert returned_titles == valid_titles
+    assert "verified_emails" not in result
+
+def test_hunter_multiple_needs(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "hunter"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: True
+    )
+
+    people = [
+        {
+            "email": "vp@example.com",
+            "position": "VP of Sales",
+            "verification": {"status": "valid"}
+        },
+        {
+            "email": "manager@example.com",
+            "position": "Sales Manager",
+            "verification": {"status": "valid"}
+        }
+    ]
+
+    monkeypatch.setattr(
+        main,
+        "execute_live_provider",
+        lambda *args: {
+            "domain": "example.com",
+            "organization": "Example",
+            "verified_emails": people
+        }
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["verified_email", "vp_sales"]
+            }
+        )
+
+    assert response.status_code == 200
+
+    result = response.json()["result"]
+
+    assert len(result["verified_emails"]) == 2
+    assert len(result["vp_sales"]) == 1
+    assert result["vp_sales"][0]["email"] == "vp@example.com"
+    assert result["domain"] == "example.com"
+    assert result["organization"] == "Example"
+
+def test_advanced_vp_sales_titles():
+    import main
+
+    valid_titles = [
+        "VP, Sales",
+        "V.P. of Sales",
+        "VP - Global Sales",
+        "Vice-President of Sales",
+        "EVP of International Sales",
+        "SVP, Regional Sales",
+        "VICE PRESIDENT OF SALES",
+        "  VP   of   Sales  ",
+    ]
+
+    invalid_titles = [
+        "Assistant to VP of Sales",
+        "Former VP of Sales",
+        "Retired VP of Sales",
+        "Associate VP of Sales",
+        "Deputy VP of Sales",
+        "Aspiring VP of Sales",
+        "Sales Manager",
+        "VP of Marketing",
+        "Sales Intern",
+        None,
+        "",
+        123,
+    ]
+
+    for title in valid_titles:
+        assert main.is_vp_sales_title(title), title
+
+    for title in invalid_titles:
+        assert not main.is_vp_sales_title(title), title
+
+def test_hunter_independent_executive_identification(monkeypatch):
+    import main
+    import json
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(main, "HUNTER_API_KEY", "test-key")
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "hunter"
+    )
+
+    payload = {
+        "data": {
+            "domain": "example.com",
+            "organization": "Example",
+            "emails": [
+                {
+                    "value": "vp@example.com",
+                    "position": "VP of Sales",
+                    "verification": {"status": "unknown"}
+                },
+                {
+                    "value": "manager@example.com",
+                    "position": "Sales Manager",
+                    "verification": {"status": "valid"}
+                }
+            ]
+        }
+    }
+
+    mock_response = MagicMock()
+    mock_response.read.return_value = (
+        json.dumps(payload).encode("utf-8")
+    )
+
+    mock_connection = MagicMock()
+    mock_connection.__enter__.return_value = mock_response
+
+    monkeypatch.setattr(
+        main.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: mock_connection
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["verified_email", "vp_sales"]
+            }
+        )
+
+    assert response.status_code == 200
+
+    result = response.json()["result"]
+
+    assert len(result["vp_sales"]) == 1
+    assert result["vp_sales"][0]["position"] == "VP of Sales"
+    assert result["vp_sales"][0]["email"] is None
+    assert result["vp_sales"][0]["email_verified"] is False
+
+    assert len(result["verified_emails"]) == 1
+    assert result["verified_emails"][0]["email"] == "manager@example.com"
+    assert result["verified_emails"][0]["email_verified"] is True
+
+    assert "contacts" not in result
+    assert "vp@example.com" not in response.text
+
+def test_cumulative_provider_cost():
+    import main
+
+    assert main.calculate_attempt_cost([]) == 0.0
+    assert main.calculate_attempt_cost(["apollo"]) == 0.03
+    assert main.calculate_attempt_cost(["pdl"]) == 0.08
+    assert main.calculate_attempt_cost(["hunter"]) == 0.05
+
+    assert main.calculate_attempt_cost(
+        ["apollo", "pdl"]
+    ) == 0.11
+
+    assert main.calculate_attempt_cost(
+        ["pdl", "apollo"]
+    ) == 0.11
+
+    assert main.calculate_attempt_cost(
+        ["apollo", "apollo"]
+    ) == 0.06
+
+
+def test_cumulative_provider_budget():
+    import main
+
+    assert main.can_attempt_provider("apollo", [], 0.03)
+    assert not main.can_attempt_provider("apollo", [], 0.02)
+
+    assert not main.can_attempt_provider(
+        "pdl", ["apollo"], 0.10
+    )
+
+    assert main.can_attempt_provider(
+        "pdl", ["apollo"], 0.11
+    )
+
+    assert not main.can_attempt_provider(
+        "apollo", ["pdl"], 0.10
+    )
+
+    assert main.can_attempt_provider(
+        "apollo", ["pdl"], 0.15
+    )
+
+    assert main.can_attempt_provider(
+        "pdl", ["apollo"], None
+    )
+
+    assert not main.can_attempt_provider(
+        "unknown", [], None
+    )
+
+    assert not main.can_attempt_provider(
+        "apollo", [], 0.0
+    )
+
+def test_unavailable_provider_fallback_budget(monkeypatch):
+    import main
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider == "pdl"
+    )
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+        return {"employee_count": 100}
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.05
+            }
+        )
+
+        assert response.status_code == 502
+        assert attempted == []
+
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.08
+            }
+        )
+
+        assert response.status_code == 200
+        assert attempted == ["pdl"]
+
+        data = response.json()
+
+        assert data["provider"] == "pdl"
+        assert data["original_provider"] == "apollo"
+        assert data["fallback_used"] is True
+        assert data["cost"] == 0.08
+        assert data["latency_ms"] == 1800
+
+def test_unavailable_provider_fallback_latency(monkeypatch):
+    import main
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider == "pdl"
+    )
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+        return {"employee_count": 100}
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.10,
+                "max_latency_ms": 1000
+            }
+        )
+
+        assert response.status_code == 502
+        assert attempted == []
+
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.10,
+                "max_latency_ms": 1800
+            }
+        )
+
+        assert response.status_code == 200
+        assert attempted == ["pdl"]
+
+        data = response.json()
+
+        assert data["provider"] == "pdl"
+        assert data["fallback_used"] is True
+        assert data["latency_ms"] == 1800
+        assert data["cost"] == 0.08
+
+def test_failed_provider_cumulative_budget(monkeypatch):
+    import main
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+
+        if provider == "apollo":
+            raise RuntimeError("Simulated Apollo outage")
+
+        return {"employee_count": 100}
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.10
+            }
+        )
+
+        assert response.status_code == 502
+        assert attempted == ["apollo"]
+        assert response.json()["cost"] == 0.03
+        assert response.json()["reason"] == "provider_unavailable"
+
+        attempted.clear()
+
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.11
+            }
+        )
+
+        assert response.status_code == 200
+        assert attempted == ["apollo", "pdl"]
+
+        data = response.json()
+
+        assert data["provider"] == "pdl"
+        assert data["original_provider"] == "apollo"
+        assert data["fallback_used"] is True
+        assert data["cost"] == 0.11
+
+def test_reverse_fallback_cumulative_budget(monkeypatch):
+    import main
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "pdl"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+
+        if provider == "pdl":
+            raise RuntimeError("Simulated PDL outage")
+
+        return {
+            "organization": {
+                "employee_count": 100
+            }
+        }
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.10
+            }
+        )
+
+        assert response.status_code == 502
+        assert attempted == ["pdl"]
+        assert response.json()["cost"] == 0.08
+        assert response.json()["reason"] == "provider_unavailable"
+
+        attempted.clear()
+
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.11
+            }
+        )
+
+        assert response.status_code == 200
+        assert attempted == ["pdl", "apollo"]
+
+        data = response.json()
+
+        assert data["provider"] == "apollo"
+        assert data["original_provider"] == "pdl"
+        assert data["fallback_used"] is True
+        assert data["cost"] == 0.11
+
+def test_double_provider_failure_cost(monkeypatch):
+    import main
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+        raise RuntimeError("Simulated provider outage")
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"],
+                "max_cost": 0.11
+            }
+        )
+
+        assert response.status_code == 502
+        assert attempted == ["apollo", "pdl"]
+
+        data = response.json()
+
+        assert data["status"] == "error"
+        assert data["reason"] == "provider_unavailable"
+        assert data["provider"] == "pdl"
+        assert data["cost"] == 0.11
+
+def test_single_provider_failure_cost(monkeypatch):
+    import main
+
+    scenarios = [
+        ("hunter", ["verified_email"], 0.05),
+        ("apollo", ["employee_count"], 0.03),
+        ("pdl", ["employee_count"], 0.08),
+    ]
+
+    for provider, need, expected_cost in scenarios:
+        attempted = []
+
+        monkeypatch.setattr(
+            main, "choose_provider",
+            lambda need: provider
+        )
+
+        monkeypatch.setattr(
+            main, "is_live_provider",
+            lambda name: name == provider
+        )
+
+        def fake_execute(name, domain):
+            attempted.append(name)
+            raise RuntimeError("Simulated provider outage")
+
+        monkeypatch.setattr(
+            main, "execute_live_provider", fake_execute
+        )
+
+        with TestClient(main.app) as client:
+            response = client.post(
+                "/enrich",
+                headers={
+                    "x-api-key": main.ROUTER_API_KEY
+                },
+                json={
+                    "domain": "example.com",
+                    "need": need
+                }
+            )
+
+            assert response.status_code == 502
+            assert attempted == [provider]
+
+            data = response.json()
+
+            assert data["status"] == "error"
+            assert data["provider"] == provider
+            assert data["reason"] == "provider_unavailable"
+            assert data["cost"] == expected_cost
+
+def test_unavailable_provider_zero_attempt_cost(monkeypatch):
+    import main
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: False
+    )
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+        raise AssertionError("Provider must not execute")
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": "example.com",
+                "need": ["employee_count"]
+            }
+        )
+
+        assert response.status_code == 502
+        assert attempted == []
+
+        data = response.json()
+
+        assert data["status"] == "error"
+        assert data["provider"] == "apollo"
+        assert data["reason"] == "provider_unavailable"
+        assert data["cost"] == 0.0
+
+def test_provider_failure_cost_persistence(monkeypatch):
+    import main
+    from uuid import uuid4
+
+    scenarios = [
+        ("hunter", ["verified_email"], 0.05),
+        ("apollo", ["employee_count"], 0.03),
+        ("pdl", ["employee_count"], 0.08),
+    ]
+
+    def fake_execute(provider, domain):
+        raise RuntimeError("Simulated provider outage")
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    with TestClient(main.app) as client:
+        for provider, need, expected_cost in scenarios:
+
+            monkeypatch.setattr(
+                main, "choose_provider",
+                lambda need, p=provider: p
+            )
+
+            monkeypatch.setattr(
+                main, "is_live_provider",
+                lambda name, p=provider: name == p
+            )
+
+            domain = f"cost-test-{uuid4().hex}.example.com"
+
+            response = client.post(
+                "/enrich",
+                headers={"x-api-key": main.ROUTER_API_KEY},
+                json={
+                    "domain": domain,
+                    "need": need
+                }
+            )
+
+            assert response.status_code == 502
+            assert response.json()["cost"] == expected_cost
+
+            rows = main.conn.execute(
+                """
+                SELECT status, reason, provider, cost
+                FROM requests
+                WHERE domain = ?
+                """,
+                (domain,)
+            ).fetchall()
+
+            assert len(rows) == 1
+
+            row = rows[0]
+
+            assert row[0] == "error"
+            assert row[1] == "provider_unavailable"
+            assert row[2] == provider
+            assert row[3] == expected_cost
+
+def test_zero_attempt_cost_persistence(monkeypatch):
+    import main
+    from uuid import uuid4
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: False
+    )
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+        raise AssertionError("Provider must not execute")
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    domain = f"zero-cost-{uuid4().hex}.example.com"
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/enrich",
+            headers={"x-api-key": main.ROUTER_API_KEY},
+            json={
+                "domain": domain,
+                "need": ["employee_count"]
+            }
+        )
+
+        assert response.status_code == 502
+        assert response.json()["cost"] == 0.0
+        assert attempted == []
+
+        rows = main.conn.execute(
+            """
+            SELECT status, reason, provider, cost,
+                   fallback_used, latency_ms
+            FROM requests
+            WHERE domain = ?
+            """,
+            (domain,)
+        ).fetchall()
+
+        assert len(rows) == 1
+
+        row = rows[0]
+
+        assert row[0] == "error"
+        assert row[1] == "provider_unavailable"
+        assert row[2] == "apollo"
+        assert row[3] == 0.0
+        assert row[4] == 0
+        assert row[5] is None
+
+def test_cumulative_fallback_cost_persistence(monkeypatch):
+    import main
+    from uuid import uuid4
+
+    attempted = []
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    with TestClient(main.app) as client:
+        for fallback_succeeds in (True, False):
+
+            attempted.clear()
+
+            def fake_execute(provider, domain):
+                attempted.append(provider)
+
+                if provider == "apollo":
+                    raise RuntimeError("Simulated Apollo outage")
+
+                if not fallback_succeeds:
+                    raise RuntimeError("Simulated PDL outage")
+
+                return {"employee_count": 100}
+
+            monkeypatch.setattr(
+                main, "execute_live_provider", fake_execute
+            )
+
+            domain = f"fallback-cost-{uuid4().hex}.example.com"
+
+            response = client.post(
+                "/enrich",
+                headers={"x-api-key": main.ROUTER_API_KEY},
+                json={
+                    "domain": domain,
+                    "need": ["employee_count"],
+                    "max_cost": 0.11
+                }
+            )
+
+            expected_status = (
+                "success" if fallback_succeeds else "error"
+            )
+
+            assert response.status_code == (
+                200 if fallback_succeeds else 502
+            )
+
+            assert attempted == ["apollo", "pdl"]
+            assert response.json()["cost"] == 0.11
+
+            rows = main.conn.execute(
+                """
+                SELECT status, provider, original_provider,
+                       fallback_used, fallback_reason, cost
+                FROM requests
+                WHERE domain = ?
+                """,
+                (domain,)
+            ).fetchall()
+
+            assert len(rows) == 1
+
+            row = rows[0]
+
+            assert row[0] == expected_status
+            assert row[1] == "pdl"
+            assert row[2] == "apollo"
+            assert row[3] == 1
+            assert row[4] == "provider_unavailable"
+            assert row[5] == 0.11
+
+def test_postgres_api_cost_persistence(monkeypatch):
+    import os
+    import pytest
+    import main
+    from uuid import uuid4
+    from postgres_database import get_postgres_connection
+
+    if os.getenv("RUN_POSTGRES_INTEGRATION") != "1":
+        pytest.skip("Requires explicit PostgreSQL integration testing")
+
+    def verify_database(connection):
+        database = connection.execute(
+            "SELECT current_database()"
+        ).fetchone()[0]
+
+        assert database == "agent_router_fresh_test", (
+            "Unsafe integration test database"
+        )
+
+    with get_postgres_connection() as connection:
+        verify_database(connection)
+
+    monkeypatch.setattr(main, "DB_ENGINE", "postgres")
+
+    monkeypatch.setattr(
+        main, "choose_provider",
+        lambda need: "apollo"
+    )
+
+    monkeypatch.setattr(
+        main, "is_live_provider",
+        lambda provider: provider in ("apollo", "pdl")
+    )
+
+    attempted = []
+
+    def fake_execute(provider, domain):
+        attempted.append(provider)
+
+        if provider == "apollo":
+            raise RuntimeError("Simulated Apollo outage")
+
+        return {"employee_count": 100}
+
+    monkeypatch.setattr(
+        main, "execute_live_provider", fake_execute
+    )
+
+    domain = f"postgres-cost-{uuid4().hex}.example.com"
+
+    try:
+        with TestClient(main.app) as client:
+            response = client.post(
+                "/enrich",
+                headers={"x-api-key": main.ROUTER_API_KEY},
+                json={
+                    "domain": domain,
+                    "need": ["employee_count"],
+                    "max_cost": 0.11
+                }
+            )
+
+            assert response.status_code == 200
+
+            body = response.json()
+
+            assert attempted == ["apollo", "pdl"]
+            assert body["cost"] == 0.11
+            assert body["provider"] == "pdl"
+            assert body["original_provider"] == "apollo"
+            assert body["fallback_used"] is True
+
+        with get_postgres_connection() as connection:
+            verify_database(connection)
+
+            rows = connection.execute(
+                """
+                SELECT request_id, status, provider,
+                       original_provider, fallback_used,
+                       fallback_reason, cost
+                FROM requests
+                WHERE domain = %s
+                """,
+                (domain,),
+            ).fetchall()
+
+            assert len(rows) == 1
+
+            row = rows[0]
+
+            assert row[0] == body["request_id"]
+            assert row[1] == "success"
+            assert row[2] == "pdl"
+            assert row[3] == "apollo"
+            assert row[4] == 1
+            assert row[5] == "provider_unavailable"
+            assert float(row[6]) == 0.11
+
+    finally:
+        with get_postgres_connection() as connection:
+            verify_database(connection)
+
+            connection.execute(
+                "DELETE FROM requests WHERE domain = %s",
+                (domain,),
+            )
+
+        with get_postgres_connection() as connection:
+            verify_database(connection)
+
+            remaining = connection.execute(
+                "SELECT COUNT(*) FROM requests WHERE domain = %s",
+                (domain,),
+            ).fetchone()[0]
+
+            assert remaining == 0

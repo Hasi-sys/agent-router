@@ -15,6 +15,9 @@ import secrets
 import hashlib
 import logging
 import asyncio
+import time
+import re
+from threading import Lock
 from contextlib import asynccontextmanager, closing
 from database import get_sqlite_connection, ensure_request_columns
 from postgres_database import (
@@ -52,6 +55,16 @@ logger.propagate = False
 
 load_dotenv(dotenv_path=".env", override=False)
 
+APP_ENV = os.getenv(
+    "AGENT_ROUTER_ENV", "development"
+).strip().lower()
+
+if APP_ENV not in ("development", "testing", "production"):
+    raise ValueError(
+        "AGENT_ROUTER_ENV must be "
+        "'development', 'testing', or 'production'"
+    )
+
 DB_PATH = os.getenv("AGENT_ROUTER_DB", "requests.db")
 
 DB_ENGINE = os.getenv("AGENT_ROUTER_DB_ENGINE", "sqlite").lower()
@@ -61,10 +74,28 @@ if DB_ENGINE not in ("sqlite", "postgres"):
         "AGENT_ROUTER_DB_ENGINE must be 'sqlite' or 'postgres'"
     )
 
+if APP_ENV == "production":
+    if DB_ENGINE != "postgres":
+        raise RuntimeError(
+            "Production requires PostgreSQL"
+        )
+
+    if not os.getenv("DATABASE_URL", "").strip():
+        raise RuntimeError(
+            "Production requires DATABASE_URL"
+        )
+
 HUNTER_API_KEY = os.getenv("HUNTER_API_KEY")
 APOLLO_API_KEY = os.getenv("APOLLO_API_KEY")
 PDL_API_KEY = os.getenv("PDL_API_KEY")
 ROUTER_API_KEY = os.getenv("ROUTER_API_KEY")
+
+if APP_ENV == "production":
+    if not ROUTER_API_KEY or len(ROUTER_API_KEY.strip()) < 32:
+        raise RuntimeError(
+            "Production requires a ROUTER_API_KEY "
+            "of at least 32 characters"
+        )
 
 RATE_LIMIT_PER_MINUTE = int(
     os.getenv("AGENT_ROUTER_RATE_LIMIT_PER_MINUTE", "60")
@@ -74,6 +105,97 @@ if RATE_LIMIT_PER_MINUTE <= 0:
     raise ValueError(
         "AGENT_ROUTER_RATE_LIMIT_PER_MINUTE must be positive"
     )
+
+IP_RATE_LIMIT_PER_MINUTE = int(
+    os.getenv("AGENT_ROUTER_IP_RATE_LIMIT_PER_MINUTE", "300")
+)
+
+if IP_RATE_LIMIT_PER_MINUTE <= 0:
+    raise ValueError(
+        "AGENT_ROUTER_IP_RATE_LIMIT_PER_MINUTE must be positive"
+    )
+
+IP_RATE_LIMIT_MAX_ENTRIES = 10000
+
+ip_rate_limit_records = {}
+ip_rate_limit_lock = Lock()
+
+def consume_ip_rate_limit(client_ip: str):
+    """Apply a bounded per-IP fixed-window rate limit."""
+    with ip_rate_limit_lock:
+        now = int(time.monotonic())
+        window_start = (now // 60) * 60
+        retry_after = 60 - (now % 60)
+
+        if ip_rate_limit_records:
+            first_record = next(
+                iter(ip_rate_limit_records.values())
+            )
+
+            if first_record[0] != window_start:
+                ip_rate_limit_records.clear()
+
+        record = ip_rate_limit_records.get(client_ip)
+
+        if record is None:
+            if len(ip_rate_limit_records) >= IP_RATE_LIMIT_MAX_ENTRIES:
+                return False, retry_after
+
+            ip_rate_limit_records[client_ip] = (
+                window_start, 1
+            )
+            return True, retry_after
+
+        if record[1] >= IP_RATE_LIMIT_PER_MINUTE:
+            return False, retry_after
+
+        ip_rate_limit_records[client_ip] = (
+            window_start, record[1] + 1
+        )
+
+        return True, retry_after
+
+    """Apply a bounded per-IP fixed-window rate limit."""
+
+    now = int(time.monotonic())
+    window_start = (now // 60) * 60
+    retry_after = 60 - (now % 60)
+
+    with ip_rate_limit_lock:
+        record = ip_rate_limit_records.get(client_ip)
+
+        if record is None or record[0] != window_start:
+
+            if len(ip_rate_limit_records) >= IP_RATE_LIMIT_MAX_ENTRIES:
+                expired = [
+                    ip
+                    for ip, value in ip_rate_limit_records.items()
+                    if value[0] != window_start
+                ]
+
+                for ip in expired:
+                    del ip_rate_limit_records[ip]
+
+            if (
+                client_ip not in ip_rate_limit_records
+                and len(ip_rate_limit_records) >= IP_RATE_LIMIT_MAX_ENTRIES
+            ):
+                return False, retry_after
+
+            ip_rate_limit_records[client_ip] = (
+                window_start, 1
+            )
+
+            return True, retry_after
+
+        if record[1] >= IP_RATE_LIMIT_PER_MINUTE:
+            return False, retry_after
+
+        ip_rate_limit_records[client_ip] = (
+            window_start, record[1] + 1
+        )
+
+        return True, retry_after
 
 def hash_api_key(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
@@ -455,15 +577,26 @@ async def rate_limit_cleanup_loop():
     while True:
         await asyncio.sleep(3600)
 
+        cleanup_worker = asyncio.create_task(
+            asyncio.to_thread(cleanup_expired_rate_limits)
+        )
+
         try:
-            deleted = await asyncio.to_thread(
-                cleanup_expired_rate_limits
-            )
+            deleted = await asyncio.shield(cleanup_worker)
 
             logger.info(
                 "Rate limit cleanup removed %s records",
                 deleted,
             )
+
+        except asyncio.CancelledError:
+            try:
+                await cleanup_worker
+            except Exception:
+                logger.error(
+                    "Rate limit cleanup failed during shutdown"
+                )
+            raise
 
         except Exception:
             logger.error("Rate limit cleanup failed")
@@ -506,6 +639,31 @@ ALLOWED_HOSTS = [
     if host.strip()
 ]
 
+if APP_ENV == "production":
+    if not os.getenv(
+        "AGENT_ROUTER_ALLOWED_HOSTS", ""
+    ).strip():
+        raise RuntimeError(
+            "Production requires explicit allowed hosts"
+        )
+
+    if not ALLOWED_HOSTS:
+        raise RuntimeError(
+            "Production allowed hosts cannot be empty"
+        )
+
+    for host in ALLOWED_HOSTS:
+        if "*" in host or host.lower() in (
+            "localhost",
+            "127.0.0.1",
+            "testserver",
+            "::1",
+        ):
+            raise RuntimeError(
+                "Production requires explicit "
+                "non-development allowed hosts"
+            )
+
 app.add_middleware(
     TrustedHostMiddleware,
     allowed_hosts=ALLOWED_HOSTS,
@@ -514,7 +672,28 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
-    response = await call_next(request)
+    client_ip = (
+        request.client.host
+        if request.client
+        else "unknown"
+    )
+
+    allowed, retry_after = consume_ip_rate_limit(
+        client_ip
+    )
+
+    if not allowed:
+        response = JSONResponse(
+            status_code=429,
+            content={
+                "detail": "IP request rate limit exceeded"
+            },
+            headers={
+                "Retry-After": str(retry_after)
+            },
+        )
+    else:
+        response = await call_next(request)
 
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -524,6 +703,25 @@ async def add_security_headers(request: Request, call_next):
     )
 
     return response
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(request: Request, exc: Exception):
+    logger.error("Unhandled internal server error")
+
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal server error"
+        },
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "Permissions-Policy": (
+                "camera=(), microphone=(), geolocation=()"
+            ),
+        },
+    )
 
 class EnrichmentRequest(BaseModel):
     domain: str = Field(..., examples=["stripe.com"])
@@ -570,10 +768,23 @@ def call_hunter(domain: str):
     emails = hunter_data.get("emails", [])
 
     verified_emails = []
+    contacts = []
 
     for email in emails:
-        verified_emails.append({
-            "email": email.get("value"),
+        if not isinstance(email, dict):
+            continue
+
+        verification = email.get("verification")
+
+        is_verified = (
+            isinstance(verification, dict)
+            and verification.get("status") == "valid"
+            and isinstance(email.get("value"), str)
+            and bool(email["value"].strip())
+        )
+
+        contact = {
+            "email": email.get("value") if is_verified else None,
             "type": email.get("type"),
             "confidence": email.get("confidence"),
             "first_name": email.get("first_name"),
@@ -582,13 +793,20 @@ def call_hunter(domain: str):
             "seniority": email.get("seniority"),
             "department": email.get("department"),
             "linkedin": email.get("linkedin"),
-            "verification": email.get("verification")
-        })
+            "verification": verification,
+            "email_verified": is_verified
+        }
+
+        contacts.append(contact)
+
+        if is_verified:
+            verified_emails.append(contact)
 
     return {
         "domain": hunter_data.get("domain", domain),
         "organization": hunter_data.get("organization"),
-        "verified_emails": verified_emails
+        "verified_emails": verified_emails,
+        "contacts": contacts
     }
 
 def call_apollo(domain: str):
@@ -725,6 +943,7 @@ def provider_unavailable_response(
     provider: str,
     original_provider: str,
     fallback_reason,
+    attempted_cost: float = 0.0,
 ):
     log_entry.update({
         "status": "error",
@@ -733,7 +952,7 @@ def provider_unavailable_response(
         "original_provider": original_provider,
         "fallback_used": provider != original_provider,
         "fallback_reason": fallback_reason,
-        "cost": 0,
+        "cost": attempted_cost,
         "latency_ms": None,
         "result": None,
     })
@@ -753,7 +972,39 @@ def provider_unavailable_response(
             "status": "error",
             "provider": provider,
             "reason": "provider_unavailable",
+            "cost": attempted_cost,
         },
+    )
+
+def is_vp_sales_title(position) -> bool:
+    """Identify VP-level sales job titles."""
+
+    if not isinstance(position, str):
+        return False
+
+    title = position.casefold().replace(".", "")
+    title = re.sub(r"[\W_]+", " ", title).strip()
+
+    excluded = (
+        r"\b(former|retired|assistant|associate|"
+        r"deputy|secretary|intern|aspiring)\b"
+    )
+
+    if re.search(excluded, title):
+        return False
+
+    vp_pattern = r"\b(vp|svp|evp|vice president)\b"
+
+    return bool(
+        re.search(vp_pattern, title)
+        and re.search(r"\bsales\b", title)
+    )
+
+def is_valid_employee_count(value) -> bool:
+    """Validate a provider-reported employee count."""
+    return (
+        type(value) is int
+        and value >= 0
     )
 
 def get_mock_result(provider: str, need: list[str]):
@@ -796,6 +1047,38 @@ PROVIDER_CONFIG = {
 def get_mock_cost(provider: str):
     return PROVIDER_CONFIG.get(provider, {}).get("cost", 0.0)
 
+def calculate_attempt_cost(attempted_providers: list[str]) -> float:
+    """Calculate cumulative estimated provider attempt costs."""
+    from decimal import Decimal
+
+    total = sum(
+        (
+            Decimal(str(PROVIDER_CONFIG[provider]["cost"]))
+            for provider in attempted_providers
+        ),
+        Decimal("0")
+    )
+
+    return float(total)
+
+
+def can_attempt_provider(
+    provider: str,
+    attempted_providers: list[str],
+    max_cost: float | None,
+) -> bool:
+    """Check whether another attempt fits the estimated budget."""
+    if provider not in PROVIDER_CONFIG:
+        return False
+
+    if max_cost is None:
+        return True
+
+    projected_cost = calculate_attempt_cost(
+        attempted_providers + [provider]
+    )
+
+    return projected_cost <= max_cost
 
 def get_mock_latency(provider: str):
     return PROVIDER_CONFIG.get(provider, {}).get("latency_ms", 1800)
@@ -1156,29 +1439,42 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
         )
 
         if live_fallback is None:
-            log_entry.update({
-                "status": "error",
-                "reason": "provider_unavailable",
-                "provider": provider,
-                "original_provider": original_provider,
-                "fallback_used": provider != original_provider,
-                "fallback_reason": fallback_reason,
-                "result": None,
-            })
+            return provider_unavailable_response(
+                log_entry,
+                provider,
+                original_provider,
+                fallback_reason,
+                attempted_cost=0.0,
+            )
 
-            save_request_to_db(log_entry)
+        if not can_attempt_provider(
+            live_fallback,
+            [],
+            request.max_cost,
+        ):
+            return provider_unavailable_response(
+                log_entry,
+                provider,
+                original_provider,
+                fallback_reason,
+            )
 
-            return JSONResponse(
-                status_code=502,
-                content={
-                    "status": "error",
-                    "provider": provider,
-                    "reason": "provider_unavailable",
-                },
+        if (
+            request.max_latency_ms is not None
+            and get_mock_latency(live_fallback)
+            > request.max_latency_ms
+        ):
+            return provider_unavailable_response(
+                log_entry,
+                provider,
+                original_provider,
+                fallback_reason,
             )
 
         provider = live_fallback
         fallback_reason = "provider_unavailable"
+        cost = get_mock_cost(provider)
+        latency_ms = get_mock_latency(provider)
 
     if provider == "hunter":
         try:
@@ -1196,6 +1492,9 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
                     provider,
                     original_provider,
                     fallback_reason,
+                    attempted_cost=calculate_attempt_cost(
+                        ["hunter"]
+                    ),
                 )
 
             provider = live_fallback
@@ -1229,27 +1528,31 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
                             },
                         )
 
-        if provider == "hunter" and "vp_sales" in request.need:
-            sales_people = []
+        if provider == "hunter":
+            contacts = result.pop(
+                "contacts",
+                result.get("verified_emails", [])
+            )
 
-            for person in result.get("verified_emails", []):
-                position = (person.get("position") or "").lower()
-                department = (person.get("department") or "").lower()
-                seniority = (person.get("seniority") or "").lower()
+            if "vp_sales" in request.need:
+                sales_people = []
 
-                if (
-                    "sales" in position
-                    or "sales" in department
-                    or "commercial" in position
-                    or "revenue" in position
-                ):
-                    sales_people.append(person)
+                for person in contacts:
+                    if not isinstance(person, dict):
+                        continue
 
-            result = {
-                "vp_sales": sales_people
-            }
+                    if is_vp_sales_title(person.get("position")):
+                        sales_people.append(person)
+
+                result["vp_sales"] = sales_people
+
+            if "verified_email" not in request.need:
+                result.pop("verified_emails", None)
 
     elif provider in ("apollo", "pdl"):
+        attempted_providers = [provider]
+        cost = calculate_attempt_cost(attempted_providers)
+
         try:
             result = execute_live_provider(provider, request.domain)
 
@@ -1262,14 +1565,14 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
 
                 if (
                     not isinstance(organization, dict)
-                    or organization.get("employee_count") is None
+                    or not is_valid_employee_count(organization.get("employee_count"))
                 ):
                     raise ValueError("Invalid Apollo response")
 
             if provider == "pdl":
                 if (
                     not isinstance(result, dict)
-                    or result.get("employee_count") is None
+                    or not is_valid_employee_count(result.get("employee_count"))
                 ):
                     raise ValueError("Invalid PDL response")
 
@@ -1286,7 +1589,24 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
                     failed_provider,
                     original_provider,
                     "provider_unavailable",
+                    attempted_cost=cost,
                 )
+
+            if not can_attempt_provider(
+                live_fallback,
+                attempted_providers,
+                request.max_cost,
+            ):
+                return provider_unavailable_response(
+                    log_entry,
+                    failed_provider,
+                    original_provider,
+                    "provider_unavailable",
+                    attempted_cost=cost,
+                )
+
+            attempted_providers.append(live_fallback)
+            cost = calculate_attempt_cost(attempted_providers)
 
             try:
                 fallback_result = execute_live_provider(
@@ -1297,9 +1617,26 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
                 if live_fallback == "pdl":
                     if (
                         not isinstance(fallback_result, dict)
-                        or fallback_result.get("employee_count") is None
+                        or not is_valid_employee_count(
+                            fallback_result.get("employee_count")
+                        )
                     ):
                         raise ValueError("Invalid PDL fallback response")
+
+                if live_fallback == "apollo":
+                    organization = (
+                        fallback_result.get("organization")
+                        if isinstance(fallback_result, dict)
+                        else None
+                    )
+
+                    if (
+                        not isinstance(organization, dict)
+                        or not is_valid_employee_count(
+                            organization.get("employee_count")
+                        )
+                    ):
+                        raise ValueError("Invalid Apollo fallback response")
 
                 result = fallback_result
 
@@ -1309,13 +1646,34 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
                     live_fallback,
                     original_provider,
                     "provider_unavailable",
+                    attempted_cost=cost,
                 )
 
             provider = live_fallback
             fallback_reason = "provider_unavailable"
+
     else:
+        if APP_ENV == "production":
+            return provider_unavailable_response(
+                log_entry,
+                provider,
+                original_provider,
+                fallback_reason,
+            )
+
         result = get_mock_result(provider, request.need)
+
+    if APP_ENV == "production" and result.get("mock") is True:
+        return provider_unavailable_response(
+            log_entry,
+            provider,
+            original_provider,
+            fallback_reason,
+            attempted_cost=cost,
+        )
+
     response_status = "mock" if result.get("mock") is True else "success"
+
     log_entry.update({
         "status": response_status,
         "provider": provider,

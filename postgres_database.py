@@ -693,7 +693,16 @@ def consume_postgres_rate_limit(
     return row[0] if row else None
 
 def cleanup_postgres_rate_limits(connection, cutoff_timestamp):
-    """Delete expired rate-limit windows."""
+    """Delete expired rate-limit windows with bounded SQL timeouts."""
+
+    connection.execute(
+        "SET LOCAL statement_timeout = '10000ms'"
+    )
+
+    connection.execute(
+        "SET LOCAL lock_timeout = '3000ms'"
+    )
+
     result = connection.execute(
         """
         DELETE FROM customer_rate_limits
