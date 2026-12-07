@@ -2057,6 +2057,29 @@ def get_customer_identity(
         "monthly_limit": auth["monthly_limit"],
     }
 
+@app.get("/usage")
+def get_usage(
+    response: Response,
+    auth: dict = Depends(verify_api_key),
+):
+    if auth["type"] != "customer":
+        raise HTTPException(
+            status_code=403,
+            detail="Customer access required",
+        )
+
+    monthly_limit = auth["monthly_limit"]
+    used = get_customer_usage(auth["customer_id"])
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return {
+        "status": "ok",
+        "monthly_limit": monthly_limit,
+        "used_requests": used,
+        "remaining_requests": max(0, monthly_limit - used),
+    }
+
 @app.get("/config")
 def config(_ = Depends(verify_api_key)):
     return {

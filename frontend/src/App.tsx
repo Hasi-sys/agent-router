@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import Login from './Login'
 import DashboardMetrics from './DashboardMetrics'
+import UsageCard from './UsageCard'
 import type { CustomerIdentity } from './Login'
 import './App.css'
 
@@ -95,6 +96,7 @@ function App() {
               </p>
 
               <DashboardMetrics apiKey={session.apiKey} />
+              <UsageCard apiKey={session.apiKey} />
             </>
           ) : (
             <section className="page-panel">

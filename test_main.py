@@ -5397,3 +5397,107 @@ def test_customer_identity_endpoint(monkeypatch):
             )
 
         main.conn.commit()
+
+def test_customer_usage_endpoint(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        main, "ROUTER_API_KEY", "system-usage-test-key"
+    )
+
+    customer = main.create_customer(
+        "Frontend Usage Test",
+        monthly_limit=5,
+    )
+
+    customer_id = customer["customer_id"]
+    api_key = customer["api_key"]
+    headers = {"x-api-key": api_key}
+
+    try:
+        with TestClient(main.app) as client:
+            response = client.get(
+                "/usage", headers=headers
+            )
+
+            assert response.status_code == 200
+            assert response.json() == {
+                "status": "ok",
+                "monthly_limit": 5,
+                "used_requests": 0,
+                "remaining_requests": 5,
+            }
+            assert response.headers["cache-control"] == "no-store"
+
+            main.consume_customer_usage(customer_id, 5)
+            main.consume_customer_usage(customer_id, 5)
+
+            response = client.get(
+                "/usage", headers=headers
+            )
+
+            assert response.status_code == 200
+            assert response.json() == {
+                "status": "ok",
+                "monthly_limit": 5,
+                "used_requests": 2,
+                "remaining_requests": 3,
+            }
+
+            for _ in range(3):
+                main.consume_customer_usage(customer_id, 5)
+
+            response = client.get(
+                "/usage", headers=headers
+            )
+
+            assert response.status_code == 200
+            assert response.json() == {
+                "status": "ok",
+                "monthly_limit": 5,
+                "used_requests": 5,
+                "remaining_requests": 0,
+            }
+
+            response = client.get("/usage")
+            assert response.status_code == 401
+
+            response = client.get(
+                "/usage",
+                headers={"x-api-key": "invalid-key"},
+            )
+            assert response.status_code == 401
+
+            response = client.get(
+                "/usage",
+                headers={
+                    "x-api-key": "system-usage-test-key"
+                },
+            )
+            assert response.status_code == 403
+
+            main.conn.execute(
+                "UPDATE customers SET active = 0 "
+                "WHERE customer_id = ?",
+                (customer_id,),
+            )
+            main.conn.commit()
+
+            response = client.get(
+                "/usage", headers=headers
+            )
+            assert response.status_code == 401
+
+    finally:
+        for table in (
+            "customer_rate_limits",
+            "customer_usage",
+            "customers",
+        ):
+            main.conn.execute(
+                f"DELETE FROM {table} WHERE customer_id = ?",
+                (customer_id,),
+            )
+
+        main.conn.commit()
