@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import Login from './Login'
+import DashboardMetrics from './DashboardMetrics'
 import type { CustomerIdentity } from './Login'
 import './App.css'
 
@@ -93,27 +94,7 @@ function App() {
                 Optimize performance.
               </p>
 
-              <div className="metrics-grid">
-                <article className="metric-card">
-                  <h3>Total Requests</h3>
-                  <strong>—</strong>
-                </article>
-
-                <article className="metric-card">
-                  <h3>Success Rate</h3>
-                  <strong>—</strong>
-                </article>
-
-                <article className="metric-card">
-                  <h3>Average Latency</h3>
-                  <strong>—</strong>
-                </article>
-
-                <article className="metric-card">
-                  <h3>Estimated Cost</h3>
-                  <strong>—</strong>
-                </article>
-              </div>
+              <DashboardMetrics apiKey={session.apiKey} />
             </>
           ) : (
             <section className="page-panel">
