@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import Login from './Login'
+import type { CustomerIdentity } from './Login'
 import './App.css'
 
 const navigation = [
@@ -14,6 +16,26 @@ type Page = (typeof navigation)[number]
 function App() {
   const [activePage, setActivePage] =
     useState<Page>('Overview')
+
+  const [session, setSession] = useState<{
+    apiKey: string
+    customer: CustomerIdentity
+  } | null>(null)
+
+  function handleLogout() {
+    setSession(null)
+    setActivePage('Overview')
+  }
+
+  if (!session) {
+    return (
+      <Login
+        onLogin={(apiKey, customer) => {
+          setSession({ apiKey, customer })
+        }}
+      />
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -50,7 +72,16 @@ function App() {
       <main className="main-content">
         <header className="topbar">
           <h1>{activePage}</h1>
-          <span>Development Environment</span>
+          <div className="account-actions">
+      <span>{session.customer.name}</span>
+
+      <button
+        className="logout-button"
+        onClick={handleLogout}
+      >
+        Sign out
+      </button>
+    </div>
         </header>
 
         <section className="page-content">

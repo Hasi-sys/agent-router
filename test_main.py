@@ -5323,3 +5323,77 @@ def test_actual_latency_database_persistence(monkeypatch, engine):
                         (domain,)
                     )
                     connection.commit()
+
+def test_customer_identity_endpoint(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        main, "ROUTER_API_KEY", "system-identity-test-key"
+    )
+
+    customer = main.create_customer(
+        "Frontend Authentication Test",
+        monthly_limit=1000,
+    )
+
+    customer_id = customer["customer_id"]
+    api_key = customer["api_key"]
+
+    try:
+        with TestClient(main.app) as client:
+            response = client.get(
+                "/auth/me",
+                headers={"x-api-key": api_key},
+            )
+
+            assert response.status_code == 200
+            assert response.json() == {
+                "customer_id": customer_id,
+                "name": "Frontend Authentication Test",
+                "monthly_limit": 1000,
+            }
+            assert response.headers["cache-control"] == "no-store"
+
+            response = client.get("/auth/me")
+            assert response.status_code == 401
+
+            response = client.get(
+                "/auth/me",
+                headers={"x-api-key": "invalid-key"},
+            )
+            assert response.status_code == 401
+
+            response = client.get(
+                "/auth/me",
+                headers={
+                    "x-api-key": "system-identity-test-key"
+                },
+            )
+            assert response.status_code == 403
+
+            main.conn.execute(
+                "UPDATE customers SET active = 0 "
+                "WHERE customer_id = ?",
+                (customer_id,),
+            )
+            main.conn.commit()
+
+            response = client.get(
+                "/auth/me",
+                headers={"x-api-key": api_key},
+            )
+            assert response.status_code == 401
+
+    finally:
+        for table in (
+            "customer_rate_limits",
+            "customer_usage",
+            "customers",
+        ):
+            main.conn.execute(
+                f"DELETE FROM {table} WHERE customer_id = ?",
+                (customer_id,),
+            )
+
+        main.conn.commit()

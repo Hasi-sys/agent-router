@@ -2038,6 +2038,25 @@ def version():
         "stage": "MVP"
     }
 
+@app.get("/auth/me")
+def get_customer_identity(
+    response: Response,
+    auth: dict = Depends(verify_api_key),
+):
+    if auth["type"] != "customer":
+        raise HTTPException(
+            status_code=403,
+            detail="Customer access required",
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return {
+        "customer_id": auth["customer_id"],
+        "name": auth["name"],
+        "monthly_limit": auth["monthly_limit"],
+    }
+
 @app.get("/config")
 def config(_ = Depends(verify_api_key)):
     return {
