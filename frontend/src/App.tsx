@@ -4,6 +4,7 @@ import DashboardMetrics from './DashboardMetrics'
 import UsageCard from './UsageCard'
 import EnrichmentPage from './EnrichmentPage'
 import RequestHistory from './RequestHistory'
+import AnalyticsPage from './AnalyticsPage'
 import type { CustomerIdentity } from './Login'
 import './App.css'
 
@@ -105,6 +106,8 @@ function App() {
               <EnrichmentPage apiKey={session.apiKey} />
             ) : activePage === 'Request History' ? (
               <RequestHistory apiKey={session.apiKey} />
+            ) : activePage === 'Analytics' ? (
+              <AnalyticsPage apiKey={session.apiKey} />
             ) : (
             <section className="page-panel">
               <h2>{activePage}</h2>
