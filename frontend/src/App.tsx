@@ -3,6 +3,7 @@ import Login from './Login'
 import DashboardMetrics from './DashboardMetrics'
 import UsageCard from './UsageCard'
 import EnrichmentPage from './EnrichmentPage'
+import RequestHistory from './RequestHistory'
 import type { CustomerIdentity } from './Login'
 import './App.css'
 
@@ -100,9 +101,11 @@ function App() {
               <UsageCard apiKey={session.apiKey} />
             </>
 
-          ) : activePage === 'Enrichment' ? (
-            <EnrichmentPage apiKey={session.apiKey} />
-          ) : (
+            ) : activePage === 'Enrichment' ? (
+              <EnrichmentPage apiKey={session.apiKey} />
+            ) : activePage === 'Request History' ? (
+              <RequestHistory apiKey={session.apiKey} />
+            ) : (
             <section className="page-panel">
               <h2>{activePage}</h2>
               <p>Coming soon.</p>

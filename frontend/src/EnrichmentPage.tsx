@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import EnrichmentForm from './EnrichmentForm'
+import EnrichmentResults from './EnrichmentResults'
 import type { EnrichmentInput } from './EnrichmentForm'
 
 type EnrichmentPageProps = {
@@ -141,20 +142,9 @@ export default function EnrichmentPage({
         </p>
       )}
 
-      {result && (
-        <section className="enrichment-card">
-          <h2>Enrichment Results</h2>
-
-          <pre
-            style={{
-              whiteSpace: 'pre-wrap',
-              overflowWrap: 'anywhere',
-            }}
-          >
-            {JSON.stringify(result, null, 2)}
-          </pre>
-        </section>
-      )}
+    {result && (
+    <EnrichmentResults result={result} />
+    )}
     </>
   )
 }

@@ -524,3 +524,267 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Enrichment results panel */
+
+.result-card {
+  margin-top: 24px;
+}
+
+.result-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.result-header h2 {
+  margin: 0;
+}
+
+.result-status {
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+
+.result-status.success {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.result-status.neutral {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.result-domain {
+  color: #64748b;
+  font-size: 15px;
+  margin-top: 8px;
+}
+
+.result-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.result-metrics .metric-card {
+  min-width: 0;
+  background: #f8fafc;
+}
+
+.result-metrics .metric-card strong {
+  font-size: 22px;
+}
+
+.result-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.result-section h3 {
+  font-size: 16px;
+  color: #0f172a;
+  margin-bottom: 16px;
+}
+
+.result-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+  font-size: 14px;
+}
+
+.result-details dt {
+  color: #64748b;
+}
+
+.result-details dd {
+  margin: 0;
+  color: #0f172a;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.result-data {
+  display: grid;
+  gap: 12px;
+}
+
+.result-data-item {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 16px;
+  min-width: 0;
+}
+
+.result-data-item h4 {
+  margin: 0 0 10px;
+  color: #64748b;
+  font-size: 13px;
+  text-transform: capitalize;
+}
+
+.result-data-item pre {
+  margin: 0;
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: 500;
+  color: #0f172a;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.result-raw {
+  margin-top: 24px;
+  border-top: 1px solid #e2e8f0;
+  padding-top: 16px;
+}
+
+.result-raw summary {
+  cursor: pointer;
+  color: #2563eb;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.result-raw pre {
+  margin-top: 16px;
+  padding: 16px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 480px;
+  overflow: auto;
+}
+
+@media (max-width: 700px) {
+  .result-metrics {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .result-details {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .result-details dd {
+    margin-bottom: 10px;
+  }
+}
+
+/* Request history */
+
+.history-card {
+  max-width: none;
+  min-width: 0;
+}
+
+.history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.history-header h2 {
+  margin: 0;
+}
+
+.history-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 24px 0;
+}
+
+.history-controls label {
+  font-size: 14px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.history-controls select {
+  padding: 10px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #0f172a;
+  font: inherit;
+}
+
+.history-table-wrapper {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.history-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  text-align: left;
+}
+
+.history-table th {
+  padding: 14px 16px;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.history-table td {
+  padding: 16px;
+  border-top: 1px solid #e2e8f0;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.history-table tbody tr:hover {
+  background: #f8fafc;
+}
+
+.history-table td:first-child {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.history-table .result-status {
+  text-transform: capitalize;
+}
+
+.history-table .logout-button {
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .history-table th,
+  .history-table td {
+    padding: 12px;
+  }
+
+  .history-controls {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
