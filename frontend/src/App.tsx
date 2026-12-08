@@ -2,6 +2,7 @@ import { useState } from 'react'
 import Login from './Login'
 import DashboardMetrics from './DashboardMetrics'
 import UsageCard from './UsageCard'
+import EnrichmentPage from './EnrichmentPage'
 import type { CustomerIdentity } from './Login'
 import './App.css'
 
@@ -98,12 +99,16 @@ function App() {
               <DashboardMetrics apiKey={session.apiKey} />
               <UsageCard apiKey={session.apiKey} />
             </>
+
+          ) : activePage === 'Enrichment' ? (
+            <EnrichmentPage apiKey={session.apiKey} />
           ) : (
             <section className="page-panel">
               <h2>{activePage}</h2>
               <p>Coming soon.</p>
             </section>
           )}
+
         </section>
       </main>
     </div>
