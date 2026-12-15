@@ -47,6 +47,10 @@ function formatData(value: unknown): string {
     return 'Not available'
   }
 
+  if (Array.isArray(value) && value.length === 0) {
+    return 'No matching results found'
+  }
+
   if (typeof value === 'number') {
     return formatNumber(value)
   }
