@@ -5,6 +5,7 @@ import UsageCard from './UsageCard'
 import EnrichmentPage from './EnrichmentPage'
 import RequestHistory from './RequestHistory'
 import AnalyticsPage from './AnalyticsPage'
+import SettingsPage from './SettingsPage'
 import type { CustomerIdentity } from './Login'
 import './App.css'
 
@@ -108,6 +109,12 @@ function App() {
               <RequestHistory apiKey={session.apiKey} />
             ) : activePage === 'Analytics' ? (
               <AnalyticsPage apiKey={session.apiKey} />
+            ) : activePage === 'Settings' ? (
+              <SettingsPage
+                apiKey={session.apiKey}
+                customer={session.customer}
+                onLogout={handleLogout}
+              />
             ) : (
             <section className="page-panel">
               <h2>{activePage}</h2>
