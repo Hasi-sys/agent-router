@@ -23,12 +23,17 @@ function App() {
   const [activePage, setActivePage] =
     useState<Page>('Overview')
 
+  const [enrichmentBusy, setEnrichmentBusy] =
+    useState(false)
+
   const [session, setSession] = useState<{
     apiKey: string
     customer: CustomerIdentity
   } | null>(null)
 
   function handleLogout() {
+    if (enrichmentBusy) return
+
     setSession(null)
     setActivePage('Overview')
   }
@@ -60,7 +65,12 @@ function App() {
                   ? 'nav-item active'
                   : 'nav-item'
               }
-              onClick={() => setActivePage(page)}
+              disabled={enrichmentBusy}
+              onClick={() => {
+                if (!enrichmentBusy) {
+                  setActivePage(page)
+                }
+              }}
               aria-current={
                 activePage === page ? 'page' : undefined
               }
@@ -84,6 +94,7 @@ function App() {
       <button
         className="logout-button"
         onClick={handleLogout}
+        disabled={enrichmentBusy}
       >
         Sign out
       </button>
@@ -104,7 +115,11 @@ function App() {
             </>
 
             ) : activePage === 'Enrichment' ? (
-              <EnrichmentPage apiKey={session.apiKey} />
+              <EnrichmentPage
+                apiKey={session.apiKey}
+                busy={enrichmentBusy}
+                setBusy={setEnrichmentBusy}
+              />
             ) : activePage === 'Request History' ? (
               <RequestHistory apiKey={session.apiKey} />
             ) : activePage === 'Analytics' ? (

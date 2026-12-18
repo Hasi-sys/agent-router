@@ -5,12 +5,16 @@ import type { EnrichmentInput } from './EnrichmentForm'
 
 type EnrichmentPageProps = {
   apiKey: string
+  busy: boolean
+  setBusy: (busy: boolean) => void
 }
 
 export default function EnrichmentPage({
   apiKey,
+  busy,
+  setBusy,
 }: EnrichmentPageProps) {
-  const [busy, setBusy] = useState(false)
+
   const [error, setError] = useState('')
 
   const [result, setResult] =
