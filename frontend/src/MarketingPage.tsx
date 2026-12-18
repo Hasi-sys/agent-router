@@ -44,8 +44,11 @@ export default function MarketingPage() {
             </p>
 
             <div className="hero-actions">
-              <a href="#how-it-works" className="marketing-primary">
-                See how it works
+              <a
+                href="mailto:hello@agentrouterhq.com?subject=Agent%20Router%20Early%20Access"
+                className="marketing-primary"
+              >
+                Request early access
               </a>
 
               <a href="#developers" className="marketing-secondary">
@@ -182,7 +185,9 @@ x-api-key: YOUR_CUSTOMER_API_KEY
 
       <footer className="marketing-footer">
         <strong>Agent Router</strong>
-        <span>Intelligent API routing infrastructure</span>
+        <a href="mailto:hello@agentrouterhq.com">
+          hello@agentrouterhq.com
+        </a>
         <span>© {new Date().getFullYear()} Agent Router</span>
       </footer>
     </div>
