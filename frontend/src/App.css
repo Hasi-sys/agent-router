@@ -170,8 +170,39 @@
   }
 
   .sidebar {
-    width: 100%;
-  }
+  width: 100%;
+  padding: 14px;
+}
+
+.brand {
+  padding: 0 0 12px;
+}
+
+.brand h2 {
+  font-size: 20px;
+}
+
+.brand p {
+  margin-top: 4px;
+}
+
+.navigation {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.nav-item {
+  min-height: 44px;
+  padding: 8px 6px;
+  font-size: 13px;
+  text-align: center;
+}
+
+.sidebar-footer {
+  display: none;
+}
 
   .topbar {
     padding: 18px;
