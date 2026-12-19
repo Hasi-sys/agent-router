@@ -1,3 +1,4 @@
+import { apiPath } from './api'
 import { useEffect, useState } from 'react'
 import EnrichmentResults from './EnrichmentResults'
 
@@ -57,7 +58,7 @@ export default function RequestHistory({
     async function loadHistory() {
       try {
         const response = await fetch(
-          `/api/requests?limit=${limit}`,
+          apiPath(`/requests?limit=${limit}`),
           {
             headers: {
               'x-api-key': apiKey,

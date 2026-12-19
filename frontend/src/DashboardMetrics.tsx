@@ -1,3 +1,4 @@
+import { apiPath } from './api'
 import { useEffect, useState } from 'react'
 
 type DashboardStats = {
@@ -26,7 +27,7 @@ export default function DashboardMetrics({
 
     async function loadStats() {
       try {
-        const response = await fetch('/api/stats', {
+        const response = await fetch(apiPath('/stats'), {
           headers: {
             'x-api-key': apiKey,
           },

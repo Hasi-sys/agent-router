@@ -1,3 +1,4 @@
+import { apiPath } from './api'
 import { useEffect, useState } from 'react'
 
 type CustomerUsage = {
@@ -25,7 +26,7 @@ export default function UsageCard({
 
     async function loadUsage() {
       try {
-        const response = await fetch('/api/usage', {
+        const response = await fetch(apiPath('/usage'), {
           headers: {
             'x-api-key': apiKey,
           },

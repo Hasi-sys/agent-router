@@ -1,3 +1,4 @@
+import { apiPath } from './api'
 import { useEffect, useState } from 'react'
 
 type AnalyticsStats = {
@@ -88,7 +89,7 @@ export default function AnalyticsPage({
 
     async function loadAnalytics() {
       try {
-        const response = await fetch('/api/stats', {
+        const response = await fetch(apiPath('/stats'), {
           headers: {
             'x-api-key': apiKey,
           },

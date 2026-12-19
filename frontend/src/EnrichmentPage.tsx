@@ -1,3 +1,4 @@
+import { apiPath } from './api'
 import { useEffect, useRef, useState } from 'react'
 import EnrichmentForm from './EnrichmentForm'
 import EnrichmentResults from './EnrichmentResults'
@@ -42,7 +43,7 @@ export default function EnrichmentPage({
     setResult(null)
 
     try {
-      const response = await fetch('/api/enrich', {
+      const response = await fetch(apiPath('/enrich'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

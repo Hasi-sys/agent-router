@@ -1,3 +1,4 @@
+import { apiPath } from './api'
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 
@@ -36,7 +37,7 @@ export default function Login({ onLogin }: LoginProps) {
     setLoading(true)
 
     try {
-      const response = await fetch('/api/auth/me', {
+      const response = await fetch(apiPath('/auth/me'), {
         method: 'GET',
         headers: {
           'x-api-key': key,

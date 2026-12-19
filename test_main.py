@@ -5517,3 +5517,47 @@ def test_customer_usage_endpoint(monkeypatch):
             )
 
         main.conn.commit()
+
+
+
+def test_frontend_entrypoints(monkeypatch, tmp_path):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "FRONTEND_DIST", tmp_path)
+
+    html = "<html><body>Agent Router</body></html>"
+    (tmp_path / "index.html").write_text(html, encoding="utf-8")
+    (tmp_path / "favicon.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+        encoding="utf-8",
+    )
+
+    with TestClient(main.app) as client:
+        for path in ("/", "/website", "/website/"):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert response.text == html
+            assert response.headers["cache-control"] == "no-cache"
+
+        assert client.head("/").status_code == 200
+        assert client.get("/favicon.svg").status_code == 200
+        assert client.get("/health").status_code == 200
+
+        for path in ("/.env", "/main.py", "/requests.db"):
+            assert client.get(path).status_code == 404
+
+
+def test_frontend_missing_build(monkeypatch, tmp_path):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "FRONTEND_DIST", tmp_path)
+
+    with TestClient(main.app) as client:
+        response = client.get("/")
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Frontend not built"
+
+        assert client.get("/favicon.svg").status_code == 404
+        assert client.get("/health").status_code == 200

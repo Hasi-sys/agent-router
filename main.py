@@ -1,7 +1,9 @@
 from contextvars import ContextVar
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi import FastAPI, Query, HTTPException, Header, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from fastapi import Response
@@ -2168,3 +2170,44 @@ def get_stats(auth: dict = Depends(verify_api_key)):
         "estimated_total_cost": round(float(cost), 2),
         "average_latency_ms": round(float(latency), 2),
     }
+
+
+
+FRONTEND_DIST = (
+    Path(__file__).resolve().parent / "frontend" / "dist"
+)
+
+if (FRONTEND_DIST / "assets").is_dir():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=FRONTEND_DIST / "assets"),
+        name="frontend-assets",
+    )
+
+
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+@app.get("/website", include_in_schema=False)
+@app.get("/website/", include_in_schema=False)
+def serve_frontend():
+    index = FRONTEND_DIST / "index.html"
+
+    if not index.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Frontend not built",
+        )
+
+    return FileResponse(
+        index,
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+def serve_favicon():
+    favicon = FRONTEND_DIST / "favicon.svg"
+
+    if not favicon.is_file():
+        raise HTTPException(status_code=404)
+
+    return FileResponse(favicon, media_type="image/svg+xml")
