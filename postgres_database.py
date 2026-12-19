@@ -718,3 +718,37 @@ def cleanup_postgres_rate_limits(connection, cutoff_timestamp):
     )
 
     return result.rowcount
+
+def create_postgres_early_access_lead(
+    connection,
+    lead_id,
+    full_name: str,
+    email: str,
+    company_name: str,
+    use_case: str,
+) -> bool:
+    """Store an early-access lead without overwriting duplicates."""
+
+    result = connection.execute(
+        """
+        INSERT INTO public.early_access_leads (
+            lead_id,
+            full_name,
+            email,
+            company_name,
+            use_case
+        )
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (lower(email)) DO NOTHING
+        RETURNING lead_id
+        """,
+        (
+            lead_id,
+            full_name,
+            email,
+            company_name,
+            use_case,
+        ),
+    )
+
+    return result.fetchone() is not None

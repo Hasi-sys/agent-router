@@ -4,7 +4,13 @@ from fastapi import FastAPI, Query, HTTPException, Header, Depends, Request
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    Field,
+    EmailStr,
+    ConfigDict,
+    field_validator,
+)
 from dotenv import load_dotenv
 from fastapi import Response
 import uuid
@@ -25,6 +31,7 @@ from contextlib import asynccontextmanager, closing
 from database import get_sqlite_connection, ensure_request_columns
 from postgres_database import (
     create_postgres_customer,
+    create_postgres_early_access_lead,
     get_postgres_connection,
     get_postgres_customer_by_api_key_hash,
     get_postgres_customer_usage,
@@ -122,6 +129,65 @@ IP_RATE_LIMIT_MAX_ENTRIES = 10000
 
 ip_rate_limit_records = {}
 ip_rate_limit_lock = Lock()
+
+EARLY_ACCESS_RATE_LIMIT = 5
+EARLY_ACCESS_WINDOW_SECONDS = 600
+EARLY_ACCESS_MAX_ENTRIES = 10000
+
+early_access_rate_records = {}
+early_access_rate_lock = Lock()
+
+
+def consume_early_access_rate_limit(client_ip: str):
+    """Apply a separate bounded rate limit to early-access submissions."""
+
+    with early_access_rate_lock:
+        now = int(time.monotonic())
+
+        window_start = (
+            now // EARLY_ACCESS_WINDOW_SECONDS
+        ) * EARLY_ACCESS_WINDOW_SECONDS
+
+        retry_after = (
+            EARLY_ACCESS_WINDOW_SECONDS
+            - (now % EARLY_ACCESS_WINDOW_SECONDS)
+        )
+
+        if early_access_rate_records:
+            first_record = next(
+                iter(early_access_rate_records.values())
+            )
+
+            if first_record[0] != window_start:
+                early_access_rate_records.clear()
+
+        record = early_access_rate_records.get(client_ip)
+
+        if record is None:
+            if (
+                len(early_access_rate_records)
+                >= EARLY_ACCESS_MAX_ENTRIES
+            ):
+                return False, retry_after
+
+            early_access_rate_records[client_ip] = (
+                window_start,
+                1,
+            )
+
+            return True, retry_after
+
+        if record[1] >= EARLY_ACCESS_RATE_LIMIT:
+            return False, retry_after
+
+        early_access_rate_records[client_ip] = (
+            window_start,
+            record[1] + 1,
+        )
+
+        return True, retry_after
+
+
 
 def consume_ip_rate_limit(client_ip: str):
     """Apply a bounded per-IP fixed-window rate limit."""
@@ -689,6 +755,99 @@ app.add_middleware(
     www_redirect=False,
 )
 
+EARLY_ACCESS_MAX_BODY_BYTES = 16 * 1024
+
+
+class EarlyAccessBodyLimitMiddleware:
+    """Limit request body size for early-access submissions."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"].rstrip("/") != "/early-access"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        async def reject_request():
+            response = JSONResponse(
+                status_code=413,
+                content={
+                    "detail": "Request body too large"
+                },
+                headers={
+                    "Cache-Control": "no-store",
+                },
+            )
+
+            await response(scope, receive, send)
+
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"content-length":
+                try:
+                    content_length = int(value)
+                except ValueError:
+                    response = JSONResponse(
+                        status_code=400,
+                        content={
+                            "detail": "Invalid Content-Length"
+                        },
+                    )
+
+                    await response(scope, receive, send)
+                    return
+
+                if content_length > EARLY_ACCESS_MAX_BODY_BYTES:
+                    await reject_request()
+                    return
+
+        body = bytearray()
+
+        while True:
+            message = await receive()
+
+            if message["type"] == "http.disconnect":
+                return
+
+            chunk = message.get("body", b"")
+
+            if (
+                len(body) + len(chunk)
+                > EARLY_ACCESS_MAX_BODY_BYTES
+            ):
+                await reject_request()
+                return
+
+            body.extend(chunk)
+
+            if not message.get("more_body", False):
+                break
+
+        body_delivered = False
+
+        async def replay_receive():
+            nonlocal body_delivered
+
+            if not body_delivered:
+                body_delivered = True
+
+                return {
+                    "type": "http.request",
+                    "body": bytes(body),
+                    "more_body": False,
+                }
+
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+app.add_middleware(EarlyAccessBodyLimitMiddleware)
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     client_ip = (
@@ -711,6 +870,31 @@ async def add_security_headers(request: Request, call_next):
                 "Retry-After": str(retry_after)
             },
         )
+    elif (
+        request.method == "POST"
+        and request.url.path.rstrip("/") == "/early-access"
+    ):
+        lead_allowed, lead_retry_after = (
+            consume_early_access_rate_limit(client_ip)
+        )
+
+        if not lead_allowed:
+            response = JSONResponse(
+                status_code=429,
+                content={
+                    "detail": (
+                        "Too many early access requests. "
+                        "Please try again later."
+                    )
+                },
+                headers={
+                    "Retry-After": str(lead_retry_after),
+                    "Cache-Control": "no-store",
+                },
+            )
+        else:
+            response = await call_next(request)
+
     else:
         response = await call_next(request)
 
@@ -741,6 +925,58 @@ async def handle_unexpected_error(request: Request, exc: Exception):
             ),
         },
     )
+
+class EarlyAccessRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+    )
+
+    full_name: str = Field(
+        min_length=2,
+        max_length=100,
+    )
+
+    email: EmailStr = Field(
+        max_length=254,
+    )
+
+    company_name: str = Field(
+        min_length=1,
+        max_length=150,
+    )
+
+    use_case: str = Field(
+        min_length=10,
+        max_length=2000,
+    )
+
+    website: str = Field(
+        default="",
+        max_length=500,
+        exclude=True,
+    )
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def validate_email_input(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("Invalid email address")
+
+        value = value.strip()
+
+        if len(value) > 254:
+            raise ValueError("Email address is too long")
+
+        if "<" in value or ">" in value:
+            raise ValueError("Enter an email address only")
+
+        return value
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        return value.lower()
 
 class EnrichmentRequest(BaseModel):
     domain: str = Field(..., examples=["stripe.com"])
@@ -1997,6 +2233,54 @@ def get_request(
         "created_at": row[14],
         "actual_provider_latency_ms": row[15]
     }
+
+@app.post("/early-access")
+def submit_early_access_request(
+    request: EarlyAccessRequest,
+    response: Response,
+):
+    import psycopg
+
+    confirmation = {
+        "status": "ok",
+        "message": (
+            "Thank you for your interest in Agent Router. "
+            "Your early access request has been received."
+        ),
+    }
+
+    response.headers["Cache-Control"] = "no-store"
+
+    # Silently discard suspected automated submissions.
+    if request.website.strip():
+        return confirmation
+
+    if DB_ENGINE != "postgres":
+        raise HTTPException(
+            status_code=503,
+            detail="Early access is temporarily unavailable",
+        )
+
+    try:
+        with get_postgres_connection() as pg_conn:
+            create_postgres_early_access_lead(
+                pg_conn,
+                lead_id=uuid.uuid4(),
+                full_name=request.full_name,
+                email=request.email,
+                company_name=request.company_name,
+                use_case=request.use_case,
+            )
+
+    except psycopg.Error:
+        logger.error("Early access database operation failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Early access is temporarily unavailable",
+        ) from None
+
+    return confirmation
 
 @app.get("/health")
 def health():

@@ -8,6 +8,18 @@ from psycopg.conninfo import conninfo_to_dict
 from postgres_database import get_postgres_connection
 
 
+@pytest.fixture(autouse=True)
+def reset_early_access_rate_records(monkeypatch):
+    import main
+
+    monkeypatch.setattr(
+        main,
+        "early_access_rate_records",
+        {},
+    )
+
+
+
 @pytest.fixture
 def lead_connection():
     if os.getenv("RUN_POSTGRES_INTEGRATION") != "1":
@@ -151,3 +163,1314 @@ def test_invalid_lead_status_rejected(lead_connection):
                 """,
                 ("invalid_status", result[0]),
             )
+
+def test_create_postgres_lead_success(lead_connection):
+    from postgres_database import create_postgres_early_access_lead
+
+    lead_id = uuid4()
+    email = f"test-{uuid4().hex}@example.com"
+
+    created = create_postgres_early_access_lead(
+        lead_connection,
+        lead_id,
+        "Test Customer",
+        email,
+        "Test Company",
+        "Automated business data enrichment",
+    )
+
+    assert created is True
+
+    row = lead_connection.execute(
+        """
+        SELECT
+            lead_id,
+            full_name,
+            email,
+            company_name,
+            use_case,
+            status
+        FROM public.early_access_leads
+        WHERE lead_id = %s
+        """,
+        (lead_id,),
+    ).fetchone()
+
+    assert row == (
+        lead_id,
+        "Test Customer",
+        email,
+        "Test Company",
+        "Automated business data enrichment",
+        "new",
+    )
+
+
+def test_create_postgres_lead_duplicate(lead_connection):
+    from postgres_database import create_postgres_early_access_lead
+
+    email = f"test-{uuid4().hex}@example.com"
+
+    first = create_postgres_early_access_lead(
+        lead_connection,
+        uuid4(),
+        "First Customer",
+        email,
+        "First Company",
+        "Business intelligence automation",
+    )
+
+    second = create_postgres_early_access_lead(
+        lead_connection,
+        uuid4(),
+        "Second Customer",
+        email,
+        "Second Company",
+        "Customer enrichment automation",
+    )
+
+    assert first is True
+    assert second is False
+
+    count = lead_connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM public.early_access_leads
+        WHERE lower(email) = lower(%s)
+        """,
+        (email,),
+    ).fetchone()[0]
+
+    assert count == 1
+
+
+def test_create_postgres_lead_preserves_original(
+    lead_connection,
+):
+    from postgres_database import create_postgres_early_access_lead
+
+    lead_id = uuid4()
+    email = f"test-{uuid4().hex}@example.com"
+
+    first = create_postgres_early_access_lead(
+        lead_connection,
+        lead_id,
+        "Original Customer",
+        email,
+        "Original Company",
+        "Original business enrichment request",
+    )
+
+    duplicate = create_postgres_early_access_lead(
+        lead_connection,
+        uuid4(),
+        "Changed Customer",
+        email.upper(),
+        "Changed Company",
+        "Changed business enrichment request",
+    )
+
+    assert first is True
+    assert duplicate is False
+
+    row = lead_connection.execute(
+        """
+        SELECT
+            lead_id,
+            full_name,
+            email,
+            company_name,
+            use_case
+        FROM public.early_access_leads
+        WHERE lower(email) = lower(%s)
+        """,
+        (email,),
+    ).fetchone()
+
+    assert row == (
+        lead_id,
+        "Original Customer",
+        email,
+        "Original Company",
+        "Original business enrichment request",
+    )
+
+def valid_early_access_payload():
+    return {
+        "full_name": "Test Customer",
+        "email": "customer@example.com",
+        "company_name": "Example Technologies",
+        "use_case": "Automating business data enrichment",
+    }
+
+
+def test_early_access_valid_request():
+    from main import EarlyAccessRequest
+
+    payload = valid_early_access_payload()
+    request = EarlyAccessRequest(**payload)
+
+    assert request.model_dump() == payload
+
+
+def test_early_access_strips_whitespace():
+    from main import EarlyAccessRequest
+
+    payload = valid_early_access_payload()
+
+    request = EarlyAccessRequest(
+        **{
+            key: f"  {value}  "
+            for key, value in payload.items()
+        }
+    )
+
+    assert request.model_dump() == payload
+
+
+def test_early_access_normalizes_email():
+    from main import EarlyAccessRequest
+
+    payload = valid_early_access_payload()
+    payload["email"] = "CUSTOMER@EXAMPLE.COM"
+
+    request = EarlyAccessRequest(**payload)
+
+    assert request.email == "customer@example.com"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("full_name", ""),
+        ("full_name", "A"),
+        ("full_name", "   "),
+        ("full_name", "A" * 101),
+        ("email", ""),
+        ("email", "invalid-email"),
+        ("email", "customer@"),
+        ("email", "@example.com"),
+        ("email", "customer example.com"),
+        ("email", "John <customer@example.com>"),
+        ("email", "A" * 255),
+        ("email", 12345),
+        ("company_name", ""),
+        ("company_name", "   "),
+        ("company_name", "A" * 151),
+        ("use_case", ""),
+        ("use_case", "Short"),
+        ("use_case", " " * 20),
+        ("use_case", "A" * 2001),
+    ],
+)
+def test_early_access_invalid_request(field, value):
+    from main import EarlyAccessRequest
+    from pydantic import ValidationError
+
+    payload = valid_early_access_payload()
+    payload[field] = value
+
+    with pytest.raises(ValidationError) as exc:
+        EarlyAccessRequest(**payload)
+
+    assert any(
+        error["loc"] == (field,)
+        for error in exc.value.errors()
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "full_name",
+        "email",
+        "company_name",
+        "use_case",
+    ],
+)
+def test_early_access_missing_required_field(field):
+    from main import EarlyAccessRequest
+    from pydantic import ValidationError
+
+    payload = valid_early_access_payload()
+    del payload[field]
+
+    with pytest.raises(ValidationError) as exc:
+        EarlyAccessRequest(**payload)
+
+    assert any(
+        error["loc"] == (field,)
+        and error["type"] == "missing"
+        for error in exc.value.errors()
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("status", "converted"),
+        ("lead_id", str(uuid4())),
+        ("created_at", "2026-12-19"),
+        ("admin", True),
+        ("monthly_limit", 999999),
+    ],
+)
+def test_early_access_forbids_extra_fields(field, value):
+    from main import EarlyAccessRequest
+    from pydantic import ValidationError
+
+    payload = valid_early_access_payload()
+    payload[field] = value
+
+    with pytest.raises(ValidationError) as exc:
+        EarlyAccessRequest(**payload)
+
+    assert any(
+        error["loc"] == (field,)
+        and error["type"] == "extra_forbidden"
+        for error in exc.value.errors()
+    )
+
+@pytest.fixture
+def early_access_api(monkeypatch):
+    import main
+    from unittest.mock import MagicMock
+    from fastapi.testclient import TestClient
+
+    connection = MagicMock()
+    connection_context = MagicMock()
+    connection_context.__enter__.return_value = connection
+    connection_context.__exit__.return_value = False
+
+    get_connection = MagicMock(
+        return_value=connection_context
+    )
+
+    create_lead = MagicMock(return_value=True)
+
+    monkeypatch.setattr(main, "DB_ENGINE", "postgres")
+
+    monkeypatch.setattr(
+        main,
+        "get_postgres_connection",
+        get_connection,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "create_postgres_early_access_lead",
+        create_lead,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "consume_ip_rate_limit",
+        lambda client_ip: (True, 0),
+    )
+
+    client = TestClient(main.app)
+
+    try:
+        yield client, connection, get_connection, create_lead
+    finally:
+        client.close()
+
+
+def test_early_access_api_success(early_access_api):
+    from uuid import UUID
+
+    client, connection, _, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert response.headers["cache-control"] == "no-store"
+
+    create_lead.assert_called_once()
+
+    args, kwargs = create_lead.call_args
+
+    assert args[0] is connection
+    assert isinstance(kwargs["lead_id"], UUID)
+    assert kwargs["full_name"] == payload["full_name"]
+    assert kwargs["email"] == payload["email"]
+    assert kwargs["company_name"] == payload["company_name"]
+    assert kwargs["use_case"] == payload["use_case"]
+
+
+def test_early_access_api_duplicate_response(early_access_api):
+    client, _, _, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+
+    create_lead.return_value = True
+
+    first = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    create_lead.return_value = False
+
+    duplicate = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert first.status_code == 200
+    assert duplicate.status_code == 200
+    assert first.json() == duplicate.json()
+    assert create_lead.call_count == 2
+
+
+def test_early_access_api_invalid_email(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+    payload["email"] = "invalid-email"
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_early_access_api_missing_fields(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    response = client.post(
+        "/early-access",
+        json={},
+    )
+
+    assert response.status_code == 422
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_early_access_api_extra_fields(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+    payload["status"] = "converted"
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_early_access_api_database_failure(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    get_connection.side_effect = psycopg.OperationalError(
+        "Sensitive database connection details"
+    )
+
+    response = client.post(
+        "/early-access",
+        json=valid_early_access_payload(),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Early access is temporarily unavailable"
+    }
+
+    assert "Sensitive" not in response.text
+    create_lead.assert_not_called()
+
+
+def test_early_access_api_insert_failure(early_access_api):
+    client, _, _, create_lead = early_access_api
+
+    create_lead.side_effect = psycopg.DatabaseError(
+        "Internal PostgreSQL error"
+    )
+
+    response = client.post(
+        "/early-access",
+        json=valid_early_access_payload(),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Early access is temporarily unavailable"
+    }
+
+    assert "PostgreSQL" not in response.text
+
+
+def test_early_access_api_sqlite_unavailable(
+    early_access_api,
+    monkeypatch,
+):
+    import main
+
+    client, _, get_connection, create_lead = early_access_api
+
+    monkeypatch.setattr(main, "DB_ENGINE", "sqlite")
+
+    response = client.post(
+        "/early-access",
+        json=valid_early_access_payload(),
+    )
+
+    assert response.status_code == 503
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_early_access_api_private_response(early_access_api):
+    client, _, _, _ = early_access_api
+
+    payload = valid_early_access_payload()
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert set(data) == {"status", "message"}
+
+    for value in payload.values():
+        assert value not in response.text
+
+    assert "lead_id" not in data
+    assert "created_at" not in data
+
+def test_early_access_api_postgres_integration(
+    lead_connection,
+    monkeypatch,
+):
+    import main
+    from contextlib import contextmanager
+    from fastapi.testclient import TestClient
+
+    @contextmanager
+    def test_connection():
+        with lead_connection.transaction():
+            yield lead_connection
+
+    monkeypatch.setattr(main, "DB_ENGINE", "postgres")
+
+    monkeypatch.setattr(
+        main,
+        "get_postgres_connection",
+        test_connection,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "consume_ip_rate_limit",
+        lambda client_ip: (True, 0),
+    )
+
+    email = f"integration-{uuid4().hex}@example.com"
+
+    payload = {
+        "full_name": "Integration Customer",
+        "email": email.upper(),
+        "company_name": "Integration Company",
+        "use_case": "Automated business intelligence enrichment",
+    }
+
+    client = TestClient(main.app)
+
+    try:
+        first = client.post(
+            "/early-access",
+            json=payload,
+        )
+
+        assert first.status_code == 200
+        assert first.json()["status"] == "ok"
+        assert first.headers["cache-control"] == "no-store"
+
+        row = lead_connection.execute(
+            """
+            SELECT
+                lead_id,
+                full_name,
+                email,
+                company_name,
+                use_case,
+                status,
+                created_at
+            FROM public.early_access_leads
+            WHERE lower(email) = lower(%s)
+            """,
+            (email,),
+        ).fetchone()
+
+        assert row is not None
+        assert row[0] is not None
+        assert row[1] == "Integration Customer"
+        assert row[2] == email
+        assert row[3] == "Integration Company"
+        assert row[4] == payload["use_case"]
+        assert row[5] == "new"
+        assert row[6] is not None
+
+        original_id = row[0]
+
+        duplicate_payload = {
+            **payload,
+            "email": email,
+            "full_name": "Changed Customer",
+            "company_name": "Changed Company",
+            "use_case": "Changed business enrichment request",
+        }
+
+        second = client.post(
+            "/early-access",
+            json=duplicate_payload,
+        )
+
+        assert second.status_code == 200
+        assert second.json() == first.json()
+
+        rows = lead_connection.execute(
+            """
+            SELECT
+                lead_id,
+                full_name,
+                company_name,
+                use_case,
+                status
+            FROM public.early_access_leads
+            WHERE lower(email) = lower(%s)
+            """,
+            (email,),
+        ).fetchall()
+
+        assert len(rows) == 1
+        assert rows[0][0] == original_id
+        assert rows[0][1] == "Integration Customer"
+        assert rows[0][2] == "Integration Company"
+        assert rows[0][3] == payload["use_case"]
+        assert rows[0][4] == "new"
+
+    finally:
+        client.close()
+
+@pytest.fixture
+def early_access_limiter(monkeypatch):
+    import main
+    from types import SimpleNamespace
+
+    clock = {"now": 1200}
+
+    monkeypatch.setattr(
+        main,
+        "early_access_rate_records",
+        {},
+    )
+
+    monkeypatch.setattr(
+        main,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock["now"]
+        ),
+    )
+
+    return main, clock
+
+
+def test_lead_rate_limit_allows_five(early_access_limiter):
+    main, _ = early_access_limiter
+
+    for _ in range(5):
+        allowed, retry_after = (
+            main.consume_early_access_rate_limit("192.0.2.1")
+        )
+
+        assert allowed is True
+        assert retry_after == 600
+
+
+def test_lead_rate_limit_blocks_sixth(early_access_limiter):
+    main, _ = early_access_limiter
+
+    for _ in range(5):
+        main.consume_early_access_rate_limit("192.0.2.1")
+
+    allowed, retry_after = (
+        main.consume_early_access_rate_limit("192.0.2.1")
+    )
+
+    assert allowed is False
+    assert retry_after == 600
+
+
+def test_lead_rate_limit_separate_ips(early_access_limiter):
+    main, _ = early_access_limiter
+
+    for _ in range(5):
+        main.consume_early_access_rate_limit("192.0.2.1")
+
+    allowed, _ = main.consume_early_access_rate_limit(
+        "192.0.2.2"
+    )
+
+    assert allowed is True
+
+
+def test_lead_rate_limit_window_reset(early_access_limiter):
+    main, clock = early_access_limiter
+
+    for _ in range(5):
+        main.consume_early_access_rate_limit("192.0.2.1")
+
+    clock["now"] = 1800
+
+    allowed, retry_after = (
+        main.consume_early_access_rate_limit("192.0.2.1")
+    )
+
+    assert allowed is True
+    assert retry_after == 600
+
+
+def test_lead_rate_limit_retry_after(early_access_limiter):
+    main, clock = early_access_limiter
+
+    for _ in range(5):
+        main.consume_early_access_rate_limit("192.0.2.1")
+
+    clock["now"] = 1500
+
+    allowed, retry_after = (
+        main.consume_early_access_rate_limit("192.0.2.1")
+    )
+
+    assert allowed is False
+    assert retry_after == 300
+
+
+def test_lead_rate_limit_memory_bound(
+    early_access_limiter,
+    monkeypatch,
+):
+    main, _ = early_access_limiter
+
+    monkeypatch.setattr(
+        main,
+        "EARLY_ACCESS_MAX_ENTRIES",
+        2,
+    )
+
+    main.consume_early_access_rate_limit("192.0.2.1")
+    main.consume_early_access_rate_limit("192.0.2.2")
+
+    allowed, _ = main.consume_early_access_rate_limit(
+        "192.0.2.3"
+    )
+
+    assert allowed is False
+    assert len(main.early_access_rate_records) == 2
+
+
+def test_lead_rate_limit_expired_records(
+    early_access_limiter,
+    monkeypatch,
+):
+    main, clock = early_access_limiter
+
+    monkeypatch.setattr(
+        main,
+        "EARLY_ACCESS_MAX_ENTRIES",
+        2,
+    )
+
+    main.consume_early_access_rate_limit("192.0.2.1")
+    main.consume_early_access_rate_limit("192.0.2.2")
+
+    clock["now"] = 1800
+
+    allowed, _ = main.consume_early_access_rate_limit(
+        "192.0.2.3"
+    )
+
+    assert allowed is True
+    assert len(main.early_access_rate_records) == 1
+    assert "192.0.2.1" not in main.early_access_rate_records
+    assert "192.0.2.2" not in main.early_access_rate_records
+
+
+def test_lead_rate_limit_concurrent_requests(
+    early_access_limiter,
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    main, _ = early_access_limiter
+
+    def submit(_):
+        allowed, _ = main.consume_early_access_rate_limit(
+            "192.0.2.1"
+        )
+        return allowed
+
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        results = list(executor.map(submit, range(20)))
+
+    assert results.count(True) == 5
+    assert results.count(False) == 15
+
+
+def test_lead_rate_limit_global_isolation(
+    early_access_limiter,
+    monkeypatch,
+):
+    main, _ = early_access_limiter
+
+    monkeypatch.setattr(main, "ip_rate_limit_records", {})
+
+    for _ in range(10):
+        main.consume_early_access_rate_limit("192.0.2.1")
+
+    assert main.ip_rate_limit_records == {}
+
+def test_lead_http_rate_limit_blocks_sixth(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, _, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+
+    for _ in range(5):
+        response = client.post(
+            "/early-access",
+            json=payload,
+        )
+
+        assert response.status_code == 200
+
+    blocked = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert blocked.status_code == 429
+    assert blocked.json() == {
+        "detail": (
+            "Too many early access requests. "
+            "Please try again later."
+        )
+    }
+
+    assert create_lead.call_count == 5
+
+
+def test_lead_http_rate_limit_retry_header(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, _, _ = early_access_api
+    _, clock = early_access_limiter
+
+    payload = valid_early_access_payload()
+
+    for _ in range(5):
+        client.post("/early-access", json=payload)
+
+    clock["now"] = 1500
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "300"
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_lead_http_rate_limit_security_headers(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, _, _ = early_access_api
+
+    payload = valid_early_access_payload()
+
+    for _ in range(5):
+        client.post("/early-access", json=payload)
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 429
+
+    assert response.headers[
+        "x-content-type-options"
+    ] == "nosniff"
+
+    assert response.headers[
+        "x-frame-options"
+    ] == "DENY"
+
+    assert response.headers[
+        "referrer-policy"
+    ] == "no-referrer"
+
+
+def test_lead_http_rate_limit_invalid_submissions(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, get_connection, create_lead = early_access_api
+
+    for _ in range(5):
+        response = client.post(
+            "/early-access",
+            json={},
+        )
+
+        assert response.status_code == 422
+
+    blocked = client.post(
+        "/early-access",
+        json={},
+    )
+
+    assert blocked.status_code == 429
+
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_lead_http_rate_limit_window_reset(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, _, create_lead = early_access_api
+    _, clock = early_access_limiter
+
+    payload = valid_early_access_payload()
+
+    for _ in range(5):
+        client.post("/early-access", json=payload)
+
+    blocked = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert blocked.status_code == 429
+
+    clock["now"] = 1800
+
+    allowed = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert allowed.status_code == 200
+    assert create_lead.call_count == 6
+
+
+def test_lead_http_rate_limit_preserves_other_routes(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, _, _ = early_access_api
+
+    payload = valid_early_access_payload()
+
+    for _ in range(5):
+        client.post("/early-access", json=payload)
+
+    blocked = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert blocked.status_code == 429
+
+    response = client.get("/version")
+
+    assert response.status_code == 200
+    assert "version" in response.json()
+
+
+def test_lead_http_rate_limit_duplicate_submissions(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, get_connection, create_lead = early_access_api
+
+    create_lead.return_value = False
+
+    payload = valid_early_access_payload()
+
+    for _ in range(5):
+        response = client.post(
+            "/early-access",
+            json=payload,
+        )
+
+        assert response.status_code == 200
+
+    blocked = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert blocked.status_code == 429
+    assert get_connection.call_count == 5
+    assert create_lead.call_count == 5
+
+def test_honeypot_missing_field_allowed(early_access_api):
+    client, _, _, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 200
+    create_lead.assert_called_once()
+
+
+def test_honeypot_empty_field_allowed(early_access_api):
+    client, _, _, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+    payload["website"] = ""
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 200
+    create_lead.assert_called_once()
+
+
+def test_honeypot_whitespace_allowed(early_access_api):
+    client, _, _, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+    payload["website"] = "   "
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 200
+    create_lead.assert_called_once()
+
+
+def test_honeypot_blocks_bot_submission(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+    payload["website"] = "https://example.com"
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert response.headers["cache-control"] == "no-store"
+
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_honeypot_identical_confirmation(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+
+    legitimate = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    payload["website"] = "automated-submission"
+
+    suspected_bot = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert legitimate.status_code == 200
+    assert suspected_bot.status_code == 200
+    assert legitimate.json() == suspected_bot.json()
+
+    assert get_connection.call_count == 1
+    assert create_lead.call_count == 1
+
+
+def test_honeypot_excluded_from_model_output():
+    from main import EarlyAccessRequest
+
+    payload = valid_early_access_payload()
+    payload["website"] = "hidden-field-value"
+
+    request = EarlyAccessRequest(**payload)
+
+    assert "website" not in request.model_dump()
+
+
+def test_honeypot_rejects_oversized_field(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+    payload["website"] = "A" * 501
+
+    response = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_honeypot_still_rate_limited(
+    early_access_api,
+    early_access_limiter,
+):
+    client, _, get_connection, create_lead = early_access_api
+
+    payload = valid_early_access_payload()
+    payload["website"] = "automated-submission"
+
+    for _ in range(5):
+        response = client.post(
+            "/early-access",
+            json=payload,
+        )
+
+        assert response.status_code == 200
+
+    blocked = client.post(
+        "/early-access",
+        json=payload,
+    )
+
+    assert blocked.status_code == 429
+
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+def test_body_limit_normal_submission(early_access_api):
+    client, _, _, create_lead = early_access_api
+
+    response = client.post(
+        "/early-access",
+        json=valid_early_access_payload(),
+    )
+
+    assert response.status_code == 200
+    create_lead.assert_called_once()
+
+
+def test_body_limit_exact_boundary(early_access_api):
+    import json
+
+    client, _, _, create_lead = early_access_api
+
+    body = json.dumps(
+        valid_early_access_payload()
+    ).encode("utf-8")
+
+    body = body.ljust(16384, b" ")
+
+    assert len(body) == 16384
+
+    response = client.post(
+        "/early-access",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    create_lead.assert_called_once()
+
+
+def test_body_limit_one_byte_over(early_access_api):
+    client, _, get_connection, create_lead = early_access_api
+
+    response = client.post(
+        "/early-access",
+        content=b"A" * 16385,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+
+    assert response.json() == {
+        "detail": "Request body too large"
+    }
+
+    get_connection.assert_not_called()
+    create_lead.assert_not_called()
+
+
+def test_body_limit_security_headers(early_access_api):
+    client, _, _, _ = early_access_api
+
+    response = client.post(
+        "/early-access",
+        content=b"A" * 20000,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def run_body_limit_middleware(
+    chunks,
+    headers=None,
+    path="/early-access",
+):
+    import asyncio
+    from main import EarlyAccessBodyLimitMiddleware
+
+    messages = []
+    received_body = []
+    pending_chunks = list(chunks)
+
+    async def receive():
+        if not pending_chunks:
+            return {"type": "http.disconnect"}
+
+        chunk = pending_chunks.pop(0)
+
+        return {
+            "type": "http.request",
+            "body": chunk,
+            "more_body": bool(pending_chunks),
+        }
+
+    async def send(message):
+        messages.append(message)
+
+    async def downstream(scope, receive, send):
+        while True:
+            message = await receive()
+
+            if message["type"] == "http.disconnect":
+                break
+
+            received_body.append(
+                message.get("body", b"")
+            )
+
+            if not message.get("more_body", False):
+                break
+
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [],
+        })
+
+        await send({
+            "type": "http.response.body",
+            "body": b"OK",
+        })
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "headers": headers or [],
+    }
+
+    middleware = EarlyAccessBodyLimitMiddleware(
+        downstream
+    )
+
+    asyncio.run(middleware(scope, receive, send))
+
+    status = next(
+        message["status"]
+        for message in messages
+        if message["type"] == "http.response.start"
+    )
+
+    return status, b"".join(received_body)
+
+
+def test_body_limit_missing_content_length():
+    status, received = run_body_limit_middleware(
+        [b"A" * 16385]
+    )
+
+    assert status == 413
+    assert received == b""
+
+
+def test_body_limit_oversized_chunks():
+    status, received = run_body_limit_middleware(
+        [
+            b"A" * 8000,
+            b"B" * 8000,
+            b"C" * 1000,
+        ]
+    )
+
+    assert status == 413
+    assert received == b""
+
+
+def test_body_limit_inaccurate_content_length():
+    status, received = run_body_limit_middleware(
+        [b"A" * 20000],
+        headers=[
+            (b"content-length", b"100"),
+        ],
+    )
+
+    assert status == 413
+    assert received == b""
+
+
+def test_body_limit_other_routes_unaffected():
+    body = b"A" * 20000
+
+    status, received = run_body_limit_middleware(
+        [body],
+        path="/enrich",
+    )
+
+    assert status == 200
+    assert received == body
