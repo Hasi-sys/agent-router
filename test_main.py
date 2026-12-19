@@ -2593,8 +2593,16 @@ def test_get_postgres_request():
 def test_postgres_health_success(monkeypatch):
     import main
     from fastapi.testclient import TestClient
+    from unittest.mock import AsyncMock
 
     monkeypatch.setattr(main, "DB_ENGINE", "postgres")
+    monkeypatch.setattr(
+        main, "validate_postgres_startup", lambda: None
+    )
+    monkeypatch.setattr(
+        main, "rate_limit_cleanup_loop",
+        AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(
         main, "check_postgres_health", lambda: True
     )
@@ -2612,11 +2620,19 @@ def test_postgres_health_success(monkeypatch):
 def test_postgres_health_failure(monkeypatch):
     import main
     from fastapi.testclient import TestClient
+    from unittest.mock import AsyncMock
 
     def unavailable():
         raise RuntimeError("Database connection failed")
 
     monkeypatch.setattr(main, "DB_ENGINE", "postgres")
+    monkeypatch.setattr(
+        main, "validate_postgres_startup", lambda: None
+    )
+    monkeypatch.setattr(
+        main, "rate_limit_cleanup_loop",
+        AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(
         main, "check_postgres_health", unavailable
     )
