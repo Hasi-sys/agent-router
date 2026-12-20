@@ -1474,3 +1474,809 @@ def test_body_limit_other_routes_unaffected():
 
     assert status == 200
     assert received == body
+
+@pytest.fixture
+def sample_early_access_leads(lead_connection):
+    from datetime import datetime, timezone, timedelta
+
+    existing = lead_connection.execute(
+        "SELECT COUNT(*) FROM public.early_access_leads"
+    ).fetchone()[0]
+
+    if existing != 0:
+        pytest.fail("Expected an empty isolated lead test table")
+
+    statuses = [
+        "new",
+        "contacted",
+        "qualified",
+        "converted",
+        "rejected",
+    ]
+
+    leads = []
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    for index, status in enumerate(statuses):
+        lead_id = uuid4()
+        email = f"lead-{uuid4().hex}@example.com"
+
+        lead_connection.execute(
+            """
+            INSERT INTO public.early_access_leads (
+                lead_id,
+                full_name,
+                email,
+                company_name,
+                use_case,
+                status,
+                created_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                lead_id,
+                f"Test Customer {index}",
+                email,
+                f"Test Company {index}",
+                "Automated business data enrichment",
+                status,
+                start + timedelta(minutes=index),
+            ),
+        )
+
+        leads.append((lead_id, email, status))
+
+    return leads
+
+
+def test_admin_leads_retrieval(
+    lead_connection,
+    sample_early_access_leads,
+):
+    from postgres_database import get_postgres_early_access_leads
+
+    rows = get_postgres_early_access_leads(
+        lead_connection,
+        "system",
+    )
+
+    assert len(rows) == 5
+
+    expected = list(reversed(sample_early_access_leads))
+
+    for row, lead in zip(rows, expected):
+        assert row[0] == lead[0]
+        assert row[2] == lead[1]
+        assert row[5] == lead[2]
+        assert row[6] is not None
+
+
+@pytest.mark.parametrize(
+    "auth_type",
+    ["customer", "anonymous", "", None],
+)
+def test_admin_leads_rejects_unauthorized(
+    lead_connection,
+    auth_type,
+):
+    from postgres_database import get_postgres_early_access_leads
+
+    with pytest.raises(PermissionError):
+        get_postgres_early_access_leads(
+            lead_connection,
+            auth_type,
+        )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "new",
+        "contacted",
+        "qualified",
+        "converted",
+        "rejected",
+    ],
+)
+def test_admin_leads_status_filter(
+    lead_connection,
+    sample_early_access_leads,
+    status,
+):
+    from postgres_database import get_postgres_early_access_leads
+
+    rows = get_postgres_early_access_leads(
+        lead_connection,
+        "system",
+        status=status,
+    )
+
+    assert len(rows) == 1
+    assert rows[0][5] == status
+
+
+def test_admin_leads_invalid_status(lead_connection):
+    from postgres_database import get_postgres_early_access_leads
+
+    with pytest.raises(ValueError):
+        get_postgres_early_access_leads(
+            lead_connection,
+            "system",
+            status="invalid",
+        )
+
+
+def test_admin_leads_pagination(
+    lead_connection,
+    sample_early_access_leads,
+):
+    from postgres_database import get_postgres_early_access_leads
+
+    first_page = get_postgres_early_access_leads(
+        lead_connection,
+        "system",
+        limit=2,
+        offset=0,
+    )
+
+    second_page = get_postgres_early_access_leads(
+        lead_connection,
+        "system",
+        limit=2,
+        offset=2,
+    )
+
+    third_page = get_postgres_early_access_leads(
+        lead_connection,
+        "system",
+        limit=2,
+        offset=4,
+    )
+
+    assert len(first_page) == 2
+    assert len(second_page) == 2
+    assert len(third_page) == 1
+
+    combined = first_page + second_page + third_page
+
+    expected_ids = [
+        lead[0]
+        for lead in reversed(sample_early_access_leads)
+    ]
+
+    assert [row[0] for row in combined] == expected_ids
+
+
+@pytest.mark.parametrize("limit", [0, -1, 101])
+def test_admin_leads_invalid_limit(
+    lead_connection,
+    limit,
+):
+    from postgres_database import get_postgres_early_access_leads
+
+    with pytest.raises(ValueError):
+        get_postgres_early_access_leads(
+            lead_connection,
+            "system",
+            limit=limit,
+        )
+
+
+def test_admin_leads_negative_offset(lead_connection):
+    from postgres_database import get_postgres_early_access_leads
+
+    with pytest.raises(ValueError):
+        get_postgres_early_access_leads(
+            lead_connection,
+            "system",
+            offset=-1,
+        )
+
+
+def test_admin_leads_empty_page(
+    lead_connection,
+    sample_early_access_leads,
+):
+    from postgres_database import get_postgres_early_access_leads
+
+    rows = get_postgres_early_access_leads(
+        lead_connection,
+        "system",
+        limit=25,
+        offset=100,
+    )
+
+    assert rows == []
+
+
+def test_admin_leads_newest_first(
+    lead_connection,
+    sample_early_access_leads,
+):
+    from postgres_database import get_postgres_early_access_leads
+
+    rows = get_postgres_early_access_leads(
+        lead_connection,
+        "system",
+    )
+
+    timestamps = [row[6] for row in rows]
+
+    assert timestamps == sorted(
+        timestamps,
+        reverse=True,
+    )
+
+
+@pytest.fixture
+def admin_leads_api(early_access_api, monkeypatch):
+    import main
+    from unittest.mock import MagicMock
+
+    client, connection, get_connection, _ = early_access_api
+
+    admin_key = "test-system-admin-key"
+    customer_key = "test-active-customer-key"
+    inactive_key = "test-inactive-customer-key"
+
+    monkeypatch.setattr(
+        main,
+        "ROUTER_API_KEY",
+        admin_key,
+    )
+
+    def lookup_customer(connection, api_key_hash):
+        if api_key_hash == main.hash_api_key(customer_key):
+            return (
+                "test-customer-id",
+                "Test Customer",
+                100,
+                1,
+            )
+
+        if api_key_hash == main.hash_api_key(inactive_key):
+            return (
+                "inactive-customer-id",
+                "Inactive Customer",
+                100,
+                0,
+            )
+
+        return None
+
+    monkeypatch.setattr(
+        main,
+        "get_postgres_customer_by_api_key_hash",
+        lookup_customer,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "enforce_customer_rate_limit",
+        lambda customer_id: 1,
+    )
+
+    get_leads = MagicMock(return_value=[])
+
+    monkeypatch.setattr(
+        main,
+        "get_postgres_early_access_leads",
+        get_leads,
+    )
+
+    return {
+        "client": client,
+        "connection": connection,
+        "get_connection": get_connection,
+        "get_leads": get_leads,
+        "admin_key": admin_key,
+        "customer_key": customer_key,
+        "inactive_key": inactive_key,
+    }
+
+
+def test_admin_api_leads_success(admin_leads_api):
+    from datetime import datetime, timezone
+
+    data = admin_leads_api
+
+    lead_id = uuid4()
+    created_at = datetime.now(timezone.utc)
+
+    data["get_leads"].return_value = [
+        (
+            lead_id,
+            "Test Prospect",
+            "prospect@example.com",
+            "Example Company",
+            "Automated business data enrichment",
+            "new",
+            created_at,
+        )
+    ]
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["status"] == "ok"
+    assert body["count"] == 1
+    assert body["limit"] == 25
+    assert body["offset"] == 0
+
+    assert body["leads"] == [
+        {
+            "lead_id": str(lead_id),
+            "full_name": "Test Prospect",
+            "email": "prospect@example.com",
+            "company_name": "Example Company",
+            "use_case": "Automated business data enrichment",
+            "status": "new",
+            "created_at": created_at.isoformat(),
+        }
+    ]
+
+    data["get_leads"].assert_called_once_with(
+        data["connection"],
+        auth_type="system",
+        limit=25,
+        offset=0,
+        status=None,
+    )
+
+
+def test_admin_api_leads_missing_key(admin_leads_api):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access"
+    )
+
+    assert response.status_code == 401
+    data["get_leads"].assert_not_called()
+
+
+def test_admin_api_leads_invalid_key(admin_leads_api):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": "invalid-test-key"},
+    )
+
+    assert response.status_code == 401
+    data["get_leads"].assert_not_called()
+
+
+def test_admin_api_leads_customer_forbidden(admin_leads_api):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["customer_key"]},
+    )
+
+    assert response.status_code == 403
+
+    assert response.json() == {
+        "detail": "System administrator access required"
+    }
+
+    data["get_leads"].assert_not_called()
+
+
+def test_admin_api_leads_inactive_customer(admin_leads_api):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["inactive_key"]},
+    )
+
+    assert response.status_code == 401
+    data["get_leads"].assert_not_called()
+
+
+def test_admin_api_leads_cache_protection(admin_leads_api):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["pragma"] == "no-cache"
+
+
+def test_admin_api_leads_empty_results(admin_leads_api):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 200
+
+    assert response.json() == {
+        "status": "ok",
+        "count": 0,
+        "limit": 25,
+        "offset": 0,
+        "leads": [],
+    }
+
+
+def test_admin_api_leads_pagination_filter(admin_leads_api):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access",
+        params={
+            "limit": 10,
+            "offset": 20,
+            "status": "qualified",
+        },
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 200
+
+    data["get_leads"].assert_called_once_with(
+        data["connection"],
+        auth_type="system",
+        limit=10,
+        offset=20,
+        status="qualified",
+    )
+
+    body = response.json()
+
+    assert body["limit"] == 10
+    assert body["offset"] == 20
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"limit": 0},
+        {"limit": 101},
+        {"limit": -1},
+        {"offset": -1},
+        {"status": "invalid"},
+        {"limit": "invalid"},
+    ],
+)
+def test_admin_api_leads_invalid_parameters(
+    admin_leads_api,
+    params,
+):
+    data = admin_leads_api
+
+    response = data["client"].get(
+        "/admin/early-access",
+        params=params,
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 422
+    data["get_leads"].assert_not_called()
+
+
+def test_admin_api_leads_database_failure(admin_leads_api):
+    data = admin_leads_api
+
+    data["get_connection"].side_effect = (
+        psycopg.OperationalError(
+            "Sensitive database connection information"
+        )
+    )
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Lead retrieval is temporarily unavailable"
+    }
+
+    assert "Sensitive" not in response.text
+    data["get_leads"].assert_not_called()
+
+
+def test_admin_api_leads_query_failure(admin_leads_api):
+    data = admin_leads_api
+
+    data["get_leads"].side_effect = psycopg.DatabaseError(
+        "Internal PostgreSQL query details"
+    )
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Lead retrieval is temporarily unavailable"
+    }
+
+    assert "PostgreSQL" not in response.text
+
+
+def test_admin_api_leads_sqlite_unavailable(
+    admin_leads_api,
+    monkeypatch,
+):
+    import main
+
+    data = admin_leads_api
+
+    monkeypatch.setattr(main, "DB_ENGINE", "sqlite")
+
+    response = data["client"].get(
+        "/admin/early-access",
+        headers={"x-api-key": data["admin_key"]},
+    )
+
+    assert response.status_code == 503
+    data["get_leads"].assert_not_called()
+
+@pytest.fixture
+def admin_postgres_api(
+    lead_connection,
+    monkeypatch,
+):
+    import main
+    from contextlib import contextmanager
+    from fastapi.testclient import TestClient
+
+    admin_key = f"test-admin-{uuid4().hex}"
+
+    @contextmanager
+    def test_connection():
+        with lead_connection.transaction():
+            yield lead_connection
+
+    monkeypatch.setattr(
+        main,
+        "DB_ENGINE",
+        "postgres",
+    )
+
+    monkeypatch.setattr(
+        main,
+        "ROUTER_API_KEY",
+        admin_key,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_postgres_connection",
+        test_connection,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "consume_ip_rate_limit",
+        lambda client_ip: (True, 0),
+    )
+
+    monkeypatch.setattr(
+        main,
+        "enforce_customer_rate_limit",
+        lambda customer_id: None,
+    )
+
+    client = TestClient(main.app)
+
+    try:
+        yield client, admin_key
+    finally:
+        client.close()
+
+
+def test_admin_http_postgres_retrieval(
+    admin_postgres_api,
+    sample_early_access_leads,
+):
+    from datetime import datetime
+
+    client, admin_key = admin_postgres_api
+
+    response = client.get(
+        "/admin/early-access",
+        headers={"x-api-key": admin_key},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["pragma"] == "no-cache"
+
+    data = response.json()
+
+    assert data["status"] == "ok"
+    assert data["count"] == 5
+    assert data["limit"] == 25
+    assert data["offset"] == 0
+    assert len(data["leads"]) == 5
+
+    expected = list(reversed(sample_early_access_leads))
+
+    for index, (lead, original) in enumerate(
+        zip(data["leads"], expected, strict=True)
+    ):
+        original_index = 4 - index
+
+        assert lead["lead_id"] == str(original[0])
+        assert lead["email"] == original[1]
+        assert lead["status"] == original[2]
+
+        assert lead["full_name"] == (
+            f"Test Customer {original_index}"
+        )
+
+        assert lead["company_name"] == (
+            f"Test Company {original_index}"
+        )
+
+        assert lead["use_case"] == (
+            "Automated business data enrichment"
+        )
+
+        created_at = datetime.fromisoformat(
+            lead["created_at"]
+        )
+
+        assert created_at.tzinfo is not None
+
+    assert admin_key not in response.text
+
+
+def test_admin_http_postgres_status_filter(
+    admin_postgres_api,
+    sample_early_access_leads,
+):
+    client, admin_key = admin_postgres_api
+
+    response = client.get(
+        "/admin/early-access",
+        headers={"x-api-key": admin_key},
+        params={"status": "qualified"},
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["status"] == "ok"
+    assert data["count"] == 1
+    assert len(data["leads"]) == 1
+
+    lead = data["leads"][0]
+    expected = sample_early_access_leads[2]
+
+    assert lead["lead_id"] == str(expected[0])
+    assert lead["email"] == expected[1]
+    assert lead["status"] == "qualified"
+
+
+def test_admin_http_postgres_pagination(
+    admin_postgres_api,
+    sample_early_access_leads,
+):
+    client, admin_key = admin_postgres_api
+
+    response = client.get(
+        "/admin/early-access",
+        headers={"x-api-key": admin_key},
+        params={
+            "limit": 2,
+            "offset": 1,
+        },
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["status"] == "ok"
+    assert data["count"] == 2
+    assert data["limit"] == 2
+    assert data["offset"] == 1
+    assert len(data["leads"]) == 2
+
+    expected = list(
+        reversed(sample_early_access_leads)
+    )[1:3]
+
+    actual_ids = [
+        lead["lead_id"]
+        for lead in data["leads"]
+    ]
+
+    expected_ids = [
+        str(lead[0])
+        for lead in expected
+    ]
+
+    assert actual_ids == expected_ids
+
+
+def test_admin_http_postgres_customer_forbidden(
+    admin_postgres_api,
+    lead_connection,
+    sample_early_access_leads,
+):
+    import main
+    from datetime import datetime, timezone
+    from postgres_database import create_postgres_customer
+
+    client, _ = admin_postgres_api
+
+    customer_key = f"test-customer-{uuid4().hex}"
+    customer_id = str(uuid4())
+
+    create_postgres_customer(
+        lead_connection,
+        customer_id=customer_id,
+        name="Integration Test Customer",
+        api_key_hash=main.hash_api_key(customer_key),
+        created_at=datetime.now(timezone.utc).isoformat(),
+        monthly_limit=100,
+    )
+
+    response = client.get(
+        "/admin/early-access",
+        headers={"x-api-key": customer_key},
+    )
+
+    assert response.status_code == 403
+
+    assert response.json() == {
+        "detail": "System administrator access required"
+    }
+
+    assert customer_key not in response.text
+
+    for lead_id, email, _ in sample_early_access_leads:
+        assert email not in response.text
+        assert str(lead_id) not in response.text
+
+
+def test_admin_http_postgres_invalid_key(
+    admin_postgres_api,
+    sample_early_access_leads,
+):
+    client, _ = admin_postgres_api
+
+    invalid_key = f"invalid-{uuid4().hex}"
+
+    response = client.get(
+        "/admin/early-access",
+        headers={"x-api-key": invalid_key},
+    )
+
+    assert response.status_code == 401
+
+    assert response.json() == {
+        "detail": "Invalid or missing API key"
+    }
+
+    assert invalid_key not in response.text
+
+    for lead_id, email, _ in sample_early_access_leads:
+        assert email not in response.text
+        assert str(lead_id) not in response.text

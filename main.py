@@ -26,12 +26,14 @@ import logging
 import asyncio
 import time
 import re
+from typing import Literal
 from threading import Lock
 from contextlib import asynccontextmanager, closing
 from database import get_sqlite_connection, ensure_request_columns
 from postgres_database import (
     create_postgres_customer,
     create_postgres_early_access_lead,
+    get_postgres_early_access_leads,
     get_postgres_connection,
     get_postgres_customer_by_api_key_hash,
     get_postgres_customer_usage,
@@ -2233,6 +2235,77 @@ def get_request(
         "created_at": row[14],
         "actual_provider_latency_ms": row[15]
     }
+
+@app.get("/admin/early-access")
+def admin_get_early_access_leads(
+    response: Response,
+    auth: dict = Depends(verify_api_key),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    status: Literal[
+        "new",
+        "contacted",
+        "qualified",
+        "converted",
+        "rejected",
+    ] | None = Query(default=None),
+):
+    import psycopg
+
+    if auth["type"] != "system":
+        raise HTTPException(
+            status_code=403,
+            detail="System administrator access required",
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    if DB_ENGINE != "postgres":
+        raise HTTPException(
+            status_code=503,
+            detail="Lead retrieval is temporarily unavailable",
+        )
+
+    try:
+        with get_postgres_connection() as pg_conn:
+            rows = get_postgres_early_access_leads(
+                pg_conn,
+                auth_type=auth["type"],
+                limit=limit,
+                offset=offset,
+                status=status,
+            )
+
+    except psycopg.Error:
+        logger.error("Early access lead retrieval failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Lead retrieval is temporarily unavailable",
+        ) from None
+
+    leads = [
+        {
+            "lead_id": str(row[0]),
+            "full_name": row[1],
+            "email": row[2],
+            "company_name": row[3],
+            "use_case": row[4],
+            "status": row[5],
+            "created_at": row[6].isoformat(),
+        }
+        for row in rows
+    ]
+
+    return {
+        "status": "ok",
+        "count": len(leads),
+        "limit": limit,
+        "offset": offset,
+        "leads": leads,
+    }
+
 
 @app.post("/early-access")
 def submit_early_access_request(

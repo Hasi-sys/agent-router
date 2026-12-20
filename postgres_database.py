@@ -752,3 +752,65 @@ def create_postgres_early_access_lead(
     )
 
     return result.fetchone() is not None
+
+def get_postgres_early_access_leads(
+    connection,
+    auth_type: str,
+    limit: int = 25,
+    offset: int = 0,
+    status: str | None = None,
+):
+    """Retrieve paginated early-access leads for administrators."""
+
+    if auth_type != "system":
+        raise PermissionError(
+            "System administrator access required"
+        )
+
+    if not 1 <= limit <= 100:
+        raise ValueError(
+            "Limit must be between 1 and 100"
+        )
+
+    if offset < 0:
+        raise ValueError(
+            "Offset must be non-negative"
+        )
+
+    allowed_statuses = {
+        "new",
+        "contacted",
+        "qualified",
+        "converted",
+        "rejected",
+    }
+
+    if status is not None and status not in allowed_statuses:
+        raise ValueError("Invalid lead status")
+
+    return connection.execute(
+        """
+        SELECT
+            lead_id,
+            full_name,
+            email,
+            company_name,
+            use_case,
+            status,
+            created_at
+        FROM public.early_access_leads
+        WHERE (
+            %s::text IS NULL
+            OR status = %s
+        )
+        ORDER BY created_at DESC, lead_id DESC
+        LIMIT %s
+        OFFSET %s
+        """,
+        (
+            status,
+            status,
+            limit,
+            offset,
+        ),
+    ).fetchall()
