@@ -1,0 +1,344 @@
+.early-access-section {
+  scroll-margin-top: 24px;
+  color-scheme: dark;
+}
+
+.early-access-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 72px;
+  align-items: center;
+}
+
+.early-access-intro {
+  min-width: 0;
+}
+
+.early-access-badge {
+  display: inline-block;
+  padding: 7px 16px;
+  margin-bottom: 22px;
+  border: 1px solid #31558c;
+  border-radius: 100px;
+  background: #13294b;
+  color: #93c5fd;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.early-access-intro h2 {
+  max-width: 490px;
+  margin: 0 0 22px;
+  font-size: clamp(32px, 4.4vw, 54px);
+  line-height: 1.15;
+  letter-spacing: -1.5px;
+  color: #f8fafc;
+}
+
+.early-access-intro > p {
+  max-width: 470px;
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.8;
+  color: #a7b6cc;
+}
+
+.early-access-benefits {
+  display: grid;
+  gap: 18px;
+  margin: 32px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.early-access-benefits li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #dbeafe;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.early-access-benefits li::before {
+  content: "\2713";
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+  background: #132e50;
+  color: #60a5fa;
+  font-weight: 700;
+}
+
+.early-access-intro .early-access-contact {
+  margin-top: 32px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.early-access-contact a {
+  color: #60a5fa;
+  font-weight: 500;
+}
+
+.early-access-contact a:hover {
+  color: #93c5fd;
+  text-decoration: underline;
+}
+
+.early-access-card {
+  min-width: 0;
+  padding: 36px;
+  border: 1px solid #304361;
+  border-radius: 20px;
+  background: linear-gradient(145deg, #16243d, #0f172a);
+  box-shadow: 0 28px 70px #00000040;
+}
+
+.early-access-form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.early-access-form h3 {
+  margin: 0;
+  color: #f8fafc;
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: -0.7px;
+}
+
+.early-access-form .early-access-description {
+  margin: -10px 0 2px;
+  color: #a7b6cc;
+  font-size: 14px;
+}
+
+.early-access-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.early-access-field label {
+  color: #e2e8f0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.early-access-field input,
+.early-access-field textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 13px 15px;
+  border: 1px solid #475569;
+  border-radius: 9px;
+  background: #0a1324;
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1.5;
+  transition: border-color 0.2s ease,
+              box-shadow 0.2s ease;
+}
+
+.early-access-field input {
+  min-height: 50px;
+}
+
+.early-access-field textarea {
+  min-height: 140px;
+  resize: vertical;
+}
+
+.early-access-field input::placeholder,
+.early-access-field textarea::placeholder {
+  color: #94a3b8;
+  opacity: 1;
+}
+
+.early-access-field input:hover,
+.early-access-field textarea:hover {
+  border-color: #64748b;
+}
+
+.early-access-field input:focus,
+.early-access-field textarea:focus {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+  background: #0d192e;
+  box-shadow: 0 0 0 3px #3b82f633;
+}
+
+.early-access-field input:disabled,
+.early-access-field textarea:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.early-access-field small {
+  color: #a7b6cc;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.early-access-honeypot {
+  display: none;
+}
+
+.early-access-form .early-access-submit {
+  width: 100%;
+  min-height: 52px;
+  padding: 14px 20px;
+  border: none;
+  border-radius: 9px;
+  background: #2563eb;
+  color: white;
+  font-size: 15px;
+  font-weight: 600;
+  transition: background-color 0.2s ease,
+              box-shadow 0.2s ease;
+}
+
+.early-access-submit:hover:not(:disabled) {
+  background: #1d4ed8;
+  box-shadow: 0 8px 24px #2563eb40;
+}
+
+.early-access-submit:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 4px;
+}
+
+.early-access-form .early-access-submit:disabled {
+  background: #334b72;
+  color: #dbeafe;
+  cursor: wait;
+}
+
+.early-access-form .early-access-privacy {
+  margin: -4px 0 0;
+  color: #a7b6cc;
+  font-size: 12px;
+  line-height: 1.7;
+  text-align: center;
+}
+
+.early-access-error {
+  padding: 14px 16px;
+  border: 1px solid #9f3a4b;
+  border-radius: 9px;
+  background: #411a2a;
+  color: #fecdd3;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.early-access-success {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 350px;
+  padding: 32px 8px;
+  text-align: center;
+}
+
+.early-access-success-icon {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  margin-bottom: 24px;
+  border: 1px solid #166534;
+  border-radius: 50%;
+  background: #10382e;
+  color: #4ade80;
+  font-size: 34px;
+  font-weight: 700;
+}
+
+.early-access-success h3 {
+  margin: 0 0 16px;
+  color: #f8fafc;
+  font-size: 28px;
+}
+
+.early-access-success p {
+  max-width: 390px;
+  margin: 0 0 14px;
+  color: #a7b6cc;
+  font-size: 15px;
+  line-height: 1.8;
+}
+
+.early-access-success .marketing-secondary {
+  margin-top: 16px;
+}
+
+@media (max-width: 1000px) {
+  .early-access-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 40px;
+    max-width: 680px;
+    margin: 0 auto;
+  }
+}
+
+@media (max-width: 700px) {
+  .early-access-layout {
+    gap: 28px;
+  }
+
+  .early-access-intro h2 {
+    font-size: 34px;
+    letter-spacing: -1px;
+  }
+
+  .early-access-card {
+    padding: 22px;
+    border-radius: 16px;
+  }
+
+  .early-access-form {
+    gap: 18px;
+  }
+
+  .early-access-form h3 {
+    font-size: 22px;
+  }
+
+  .early-access-benefits {
+    gap: 14px;
+    margin: 24px 0;
+  }
+
+  .early-access-benefits li {
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 380px) {
+  .early-access-card {
+    padding: 16px;
+  }
+
+  .early-access-intro h2 {
+    font-size: 30px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .early-access-submit,
+  .early-access-field input,
+  .early-access-field textarea {
+    transition: none;
+  }
+}

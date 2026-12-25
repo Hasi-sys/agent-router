@@ -1,4 +1,5 @@
 import './MarketingPage.css'
+import EarlyAccessForm from './EarlyAccessForm'
 
 const isPublicDomain =
   window.location.hostname === 'agentrouterhq.com' ||
@@ -45,7 +46,7 @@ export default function MarketingPage() {
 
             <div className="hero-actions">
               <a
-                href="mailto:hello@agentrouterhq.com?subject=Agent%20Router%20Early%20Access"
+                href="#early-access"
                 className="marketing-primary"
               >
                 Request early access
@@ -181,6 +182,8 @@ x-api-key: YOUR_CUSTOMER_API_KEY
 }`}
           </pre>
         </section>
+
+        <EarlyAccessForm />
       </main>
 
       <footer className="marketing-footer">
