@@ -850,6 +850,29 @@ class EarlyAccessBodyLimitMiddleware:
 
 app.add_middleware(EarlyAccessBodyLimitMiddleware)
 
+
+def apply_security_headers(
+    request: Request,
+    response: Response,
+) -> None:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=()"
+    )
+
+    # Prevent caching of database health responses.
+    if request.url.path.rstrip("/") == "/health":
+        response.headers["Cache-Control"] = "no-store"
+
+    # Gradual HSTS rollout for production HTTPS traffic.
+    if APP_ENV == "production" and request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=300"
+        )
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     client_ip = (
@@ -900,33 +923,28 @@ async def add_security_headers(request: Request, call_next):
     else:
         response = await call_next(request)
 
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = (
-        "camera=(), microphone=(), geolocation=()"
-    )
+    apply_security_headers(request, response)
 
     return response
 
+
 @app.exception_handler(Exception)
-async def handle_unexpected_error(request: Request, exc: Exception):
+async def handle_unexpected_error(
+    request: Request,
+    exc: Exception,
+):
     logger.error("Unhandled internal server error")
 
-    return JSONResponse(
+    response = JSONResponse(
         status_code=500,
         content={
             "detail": "Internal server error"
         },
-        headers={
-            "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "DENY",
-            "Referrer-Policy": "no-referrer",
-            "Permissions-Policy": (
-                "camera=(), microphone=(), geolocation=()"
-            ),
-        },
     )
+
+    apply_security_headers(request, response)
+
+    return response
 
 class EarlyAccessRequest(BaseModel):
     model_config = ConfigDict(
@@ -2542,6 +2560,23 @@ if (FRONTEND_DIST / "assets").is_dir():
     )
 
 
+FRONTEND_CSP_REPORT_ONLY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "frame-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "report-uri /csp-report; "
+    "report-to csp"
+)
+
+
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 @app.get("/website", include_in_schema=False)
 @app.get("/website/", include_in_schema=False)
@@ -2554,9 +2589,48 @@ def serve_frontend():
             detail="Frontend not built",
         )
 
+    headers = {
+        "Cache-Control": "no-cache",
+        "Content-Security-Policy-Report-Only": (
+            FRONTEND_CSP_REPORT_ONLY
+        ),
+        "Reporting-Endpoints": 'csp="/csp-report"',
+    }
+
     return FileResponse(
         index,
-        headers={"Cache-Control": "no-cache"},
+        headers=headers,
+    )
+
+
+@app.post(
+    "/csp-report",
+    include_in_schema=False,
+    status_code=204,
+)
+async def receive_csp_report(request: Request):
+    content_type = (
+        request.headers.get("content-type", "")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+
+    if content_type not in {
+        "application/csp-report",
+        "application/reports+json",
+    }:
+        return Response(
+            status_code=415,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # Avoid storing potentially sensitive browser report data.
+    logger.info("CSP report received")
+
+    return Response(
+        status_code=204,
+        headers={"Cache-Control": "no-store"},
     )
 
 
