@@ -2560,7 +2560,7 @@ if (FRONTEND_DIST / "assets").is_dir():
     )
 
 
-FRONTEND_CSP_REPORT_ONLY = (
+FRONTEND_CSP = (
     "default-src 'self'; "
     "script-src 'self'; "
     "style-src 'self'; "
@@ -2591,9 +2591,7 @@ def serve_frontend():
 
     headers = {
         "Cache-Control": "no-cache",
-        "Content-Security-Policy-Report-Only": (
-            FRONTEND_CSP_REPORT_ONLY
-        ),
+        "Content-Security-Policy": FRONTEND_CSP,
         "Reporting-Endpoints": 'csp="/csp-report"',
     }
 

@@ -188,7 +188,7 @@ def test_security_headers_on_500(
     "path",
     ["/", "/website", "/website/"],
 )
-def test_frontend_csp_report_only(
+def test_frontend_csp_enforced(
     security_client,
     monkeypatch,
     tmp_path,
@@ -206,9 +206,7 @@ def test_frontend_csp_report_only(
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-cache"
 
-    policy = response.headers[
-        "Content-Security-Policy-Report-Only"
-    ]
+    policy = response.headers["Content-Security-Policy"]
 
     directives = {
         item.strip()
@@ -239,7 +237,9 @@ def test_frontend_csp_report_only(
         'csp="/csp-report"'
     )
 
-    assert "Content-Security-Policy" not in response.headers
+    assert "Content-Security-Policy-Report-Only" not in (
+        response.headers
+    )
 
     assert_security_headers(response)
 
@@ -261,8 +261,16 @@ def test_frontend_head_csp(
     assert response.status_code == 200
     assert response.content == b""
 
-    assert "Content-Security-Policy-Report-Only" in (
+    assert response.headers["Content-Security-Policy"] == (
+        main.FRONTEND_CSP
+    )
+
+    assert "Content-Security-Policy-Report-Only" not in (
         response.headers
+    )
+
+    assert response.headers["Reporting-Endpoints"] == (
+        'csp="/csp-report"'
     )
 
 
@@ -282,6 +290,7 @@ def test_documentation_excluded_from_frontend_csp(
         response.headers
     )
 
+    assert "Content-Security-Policy" not in response.headers
     assert "Reporting-Endpoints" not in response.headers
 
     assert_security_headers(response)
