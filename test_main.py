@@ -2126,9 +2126,11 @@ def test_postgres_quota_concurrent_requests():
     import os
     import uuid
     from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
     from datetime import datetime, timezone
 
     import pytest
+    from psycopg.conninfo import conninfo_to_dict
     from postgres_database import (
         get_postgres_connection,
         create_postgres_customer,
@@ -2138,16 +2140,41 @@ def test_postgres_quota_concurrent_requests():
     if os.getenv("RUN_POSTGRES_INTEGRATION") != "1":
         pytest.skip("Requires explicit PostgreSQL integration testing")
 
+    config = conninfo_to_dict(os.environ["DATABASE_URL"])
+
+    if config.get("host") not in (
+        "localhost", "127.0.0.1", "::1"
+    ):
+        pytest.fail("Unsafe database host")
+
+    if config.get("hostaddr") not in ("127.0.0.1", "::1"):
+        pytest.fail("Explicit loopback address required")
+
+    if config.get("dbname") != "agent_router_fresh_test":
+        pytest.fail("Unsafe database target")
+
+    @contextmanager
+    def verified_test_connection():
+        with get_postgres_connection() as connection:
+            database = connection.execute(
+                "SELECT current_database()"
+            ).fetchone()[0]
+
+            if database != "agent_router_fresh_test":
+                pytest.fail("Incorrect integration database")
+
+            yield connection
+
     customer_id = str(uuid.uuid4())
     period = datetime.now(timezone.utc).strftime("%Y-%m")
 
     def consume():
-        with get_postgres_connection() as connection:
+        with verified_test_connection() as connection:
             return consume_postgres_customer_usage(
                 connection, customer_id, period, 2
             )
 
-    with get_postgres_connection() as connection:
+    with verified_test_connection() as connection:
         create_postgres_customer(
             connection,
             customer_id=customer_id,
@@ -2161,11 +2188,13 @@ def test_postgres_quota_concurrent_requests():
         with ThreadPoolExecutor(max_workers=5) as executor:
             results = list(executor.map(lambda _: consume(), range(5)))
 
-        assert sorted(value for value in results if value is not None) == [1, 2]
+        assert sorted(
+            value for value in results if value is not None
+        ) == [1, 2]
         assert results.count(None) == 3
 
     finally:
-        with get_postgres_connection() as connection:
+        with verified_test_connection() as connection:
             connection.execute(
                 "DELETE FROM customer_usage WHERE customer_id = %s",
                 (customer_id,),
