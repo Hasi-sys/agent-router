@@ -295,6 +295,7 @@ def create_customer(name: str, monthly_limit: int = 1000) -> dict:
             "created_at": created_at,
         }
 
+    cursor = conn.cursor()
     cursor.execute(
         """
         INSERT INTO customers (
@@ -542,6 +543,7 @@ def verify_api_key(x_api_key: str = Header(None)):
             )
     else:
 
+        cursor = conn.cursor()
         customer = cursor.execute(
             """
             SELECT customer_id, name, monthly_limit, active
@@ -1526,6 +1528,7 @@ def save_request_to_db(entry: dict):
                 "Cannot change request customer ownership"
             )
 
+    cursor = conn.cursor()
     cursor.execute(
         """
         INSERT INTO requests (
@@ -2133,6 +2136,7 @@ def get_requests(
                 limit,
             )
     else:
+        cursor = conn.cursor()
         cursor.execute("""
             SELECT
                 request_id,
@@ -2200,6 +2204,7 @@ def get_request(
                 auth.get("customer_id"),
             )
     else:
+        cursor = conn.cursor()
         cursor.execute("""
             SELECT
                 request_id,
