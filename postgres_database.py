@@ -383,6 +383,7 @@ def validate_postgres_startup() -> None:
         "requests",
         "admin_audit_logs",
         "customer_rate_limits",
+        "customer_sessions",
     )
 
     with get_postgres_connection() as connection:
@@ -409,6 +410,36 @@ def validate_postgres_startup() -> None:
         validate_postgres_constraints(connection)
         validate_postgres_permissions(connection)
         validate_postgres_nullability(connection)
+        validate_session_revocation_trigger(connection)
+
+
+def validate_session_revocation_trigger(connection) -> None:
+    """Require the enabled row-level AFTER UPDATE trigger from migration 006."""
+    row = connection.execute("""
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_trigger AS t
+            WHERE t.tgrelid = 'public.customers'::regclass
+              AND t.tgname = 'customer_sessions_revoke_on_change'
+              AND t.tgfoid = to_regprocedure('public.revoke_customer_browser_sessions()')
+              AND NOT t.tgisinternal
+              AND t.tgenabled IN ('O', 'A')
+              AND t.tgtype = 17  -- ROW (1) and UPDATE (16), AFTER
+              AND (
+                  cardinality(t.tgattr::smallint[]) = 0 OR (
+                      SELECT count(*)
+                      FROM pg_catalog.pg_attribute AS a
+                      WHERE a.attrelid = t.tgrelid
+                        AND a.attnum = ANY(t.tgattr::smallint[])
+                        AND a.attname IN ('api_key_hash', 'active')
+                        AND NOT a.attisdropped
+                  ) = 2
+              )
+        )
+    """).fetchone()
+    if not row or not row[0]:
+        raise RuntimeError("Missing, disabled or misconfigured session revocation trigger")
+
 
 def validate_postgres_columns(connection) -> None:
     """Ensure all required database columns exist."""
@@ -438,6 +469,9 @@ def validate_postgres_columns(connection) -> None:
             "customer_id",
             "window_start",
             "request_count",
+        },
+        "customer_sessions": {
+            "session_token_hash", "customer_id", "created_at", "expires_at",
         },
     }
 
@@ -510,6 +544,12 @@ def validate_postgres_column_types(connection) -> None:
             "window_start": "bigint",
             "request_count": "integer",
         },
+        "customer_sessions": {
+            "session_token_hash": "text",
+            "customer_id": "text",
+            "created_at": "timestamp with time zone",
+            "expires_at": "timestamp with time zone",
+        },
     }
 
     rows = connection.execute("""
@@ -555,6 +595,13 @@ def validate_postgres_constraints(connection) -> None:
             "customer_rate_limits",
             "CHECK ((request_count >= 0))",
         ),
+        ("customer_sessions", "PRIMARY KEY (session_token_hash)"),
+        (
+            "customer_sessions",
+            "FOREIGN KEY (customer_id) REFERENCES customers(customer_id) ON DELETE CASCADE",
+        ),
+        ("customer_sessions", "CHECK ((expires_at > created_at))"),
+        ("customer_sessions", "CHECK ((session_token_hash ~ '^[0-9a-f]{64}$'::text))"),
     }
 
     rows = connection.execute("""
@@ -593,6 +640,7 @@ def validate_postgres_permissions(connection) -> None:
         "customer_rate_limits": (
             "SELECT", "INSERT", "UPDATE", "DELETE"
         ),
+        "customer_sessions": ("SELECT", "INSERT", "DELETE"),
     }
     for table, permissions in required_permissions.items():
         for permission in permissions:
@@ -652,6 +700,9 @@ def validate_postgres_nullability(connection) -> None:
             "customer_id",
             "window_start",
             "request_count",
+        },
+        "customer_sessions": {
+            "session_token_hash", "customer_id", "created_at", "expires_at",
         },
     }
 

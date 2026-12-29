@@ -1,4 +1,4 @@
-import { apiPath } from './api'
+import { workspaceFetch } from './session'
 import { useEffect, useState } from 'react'
 import EnrichmentResults from './EnrichmentResults'
 
@@ -9,7 +9,7 @@ type HistoryRequest = Record<string, unknown> & {
 }
 
 type RequestHistoryProps = {
-  apiKey: string
+  customerId: string
 }
 
 function formatDate(value: unknown): string {
@@ -39,7 +39,7 @@ function isHistoryRequest(
 }
 
 export default function RequestHistory({
-  apiKey,
+  customerId,
 }: RequestHistoryProps) {
   const [requests, setRequests] =
     useState<HistoryRequest[]>([])
@@ -57,12 +57,8 @@ export default function RequestHistory({
 
     async function loadHistory() {
       try {
-        const response = await fetch(
-          apiPath(`/requests?limit=${limit}`),
+        const response = await workspaceFetch(customerId, `/requests?limit=${limit}`,
           {
-            headers: {
-              'x-api-key': apiKey,
-            },
             cache: 'no-store',
             redirect: 'error',
             signal: controller.signal,
@@ -117,7 +113,7 @@ export default function RequestHistory({
     void loadHistory()
 
     return () => controller.abort()
-  }, [apiKey, limit, refreshVersion])
+  }, [customerId, limit, refreshVersion])
 
   function resetHistory() {
     setLoading(true)

@@ -1,4 +1,4 @@
-import { apiPath } from './api'
+import { workspaceFetch } from './session'
 import { useEffect, useState } from 'react'
 
 type DashboardStats = {
@@ -9,11 +9,11 @@ type DashboardStats = {
 }
 
 type DashboardMetricsProps = {
-  apiKey: string
+  customerId: string
 }
 
 export default function DashboardMetrics({
-  apiKey,
+  customerId,
 }: DashboardMetricsProps) {
   const [stats, setStats] =
     useState<DashboardStats | null>(null)
@@ -27,10 +27,7 @@ export default function DashboardMetrics({
 
     async function loadStats() {
       try {
-        const response = await fetch(apiPath('/stats'), {
-          headers: {
-            'x-api-key': apiKey,
-          },
+        const response = await workspaceFetch(customerId, '/stats', {
           cache: 'no-store',
           redirect: 'error',
           signal: controller.signal,
@@ -87,7 +84,7 @@ export default function DashboardMetrics({
     void loadStats()
 
     return () => controller.abort()
-  }, [apiKey, refreshVersion])
+  }, [customerId, refreshVersion])
 
   function refreshMetrics() {
     setLoading(true)

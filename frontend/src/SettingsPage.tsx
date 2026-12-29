@@ -19,6 +19,7 @@ export default function SettingsPage({
   const [copyError, setCopyError] = useState(false)
 
   async function copyApiKey() {
+    if (!apiKey) return
     setCopyMessage('')
     setCopyError(false)
 
@@ -83,8 +84,13 @@ export default function SettingsPage({
               type="button"
               className="logout-button"
               onClick={copyApiKey}
+              disabled={!apiKey}
             >
-              Copy API Key
+              {!apiKey
+                ? 'Key unavailable after refresh'
+                : copyMessage && !copyError
+                  ? 'Copied!'
+                  : 'Copy API Key'}
             </button>
           </div>
 

@@ -2985,11 +2985,28 @@ def test_postgres_startup_rejects_missing_sequence_permission():
 
     connection = MagicMock()
 
-    connection.execute.return_value.fetchone.side_effect = (
-        [(True,)] * 14
-        + [("public.admin_audit_logs_id_seq",)]
-        + [(False,)]
-    )
+    def answer(sql, params=None):
+        cursor = MagicMock()
+
+        if 'has_table_privilege' in sql:
+            cursor.fetchone.return_value = (True,)
+
+        elif 'pg_get_serial_sequence' in sql:
+            cursor.fetchone.return_value = (
+                'public.admin_audit_logs_id_seq',
+            )
+
+        elif 'has_sequence_privilege' in sql:
+            assert params == ('public.admin_audit_logs_id_seq',)
+            assert 'USAGE' in sql
+            cursor.fetchone.return_value = (False,)
+
+        else:
+            raise AssertionError(sql)
+
+        return cursor
+
+    connection.execute.side_effect = answer
 
     with pytest.raises(
         RuntimeError,
@@ -3316,6 +3333,12 @@ def test_postgres_required_columns_regression():
         ],
         "customer_rate_limits": [
             "customer_id", "window_start", "request_count",
+        ],
+        "customer_sessions": [
+            "session_token_hash",
+            "customer_id",
+            "created_at",
+            "expires_at",
         ],
     }
 

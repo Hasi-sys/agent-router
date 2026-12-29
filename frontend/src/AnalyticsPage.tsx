@@ -1,4 +1,4 @@
-import { apiPath } from './api'
+import { workspaceFetch } from './session'
 import { useEffect, useState } from 'react'
 
 type AnalyticsStats = {
@@ -17,7 +17,7 @@ type AnalyticsStats = {
 }
 
 type AnalyticsPageProps = {
-  apiKey: string
+  customerId: string
 }
 
 function isAnalyticsStats(
@@ -74,7 +74,7 @@ function isAnalyticsStats(
 }
 
 export default function AnalyticsPage({
-  apiKey,
+  customerId,
 }: AnalyticsPageProps) {
   const [stats, setStats] =
     useState<AnalyticsStats | null>(null)
@@ -89,10 +89,7 @@ export default function AnalyticsPage({
 
     async function loadAnalytics() {
       try {
-        const response = await fetch(apiPath('/stats'), {
-          headers: {
-            'x-api-key': apiKey,
-          },
+        const response = await workspaceFetch(customerId, '/stats', {
           cache: 'no-store',
           redirect: 'error',
           signal: controller.signal,
@@ -144,7 +141,7 @@ export default function AnalyticsPage({
     void loadAnalytics()
 
     return () => controller.abort()
-  }, [apiKey, refreshVersion])
+  }, [customerId, refreshVersion])
 
   function refreshAnalytics() {
     setLoading(true)

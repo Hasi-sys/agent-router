@@ -1,17 +1,17 @@
-import { apiPath } from './api'
+import { workspaceFetch } from './session'
 import { useEffect, useRef, useState } from 'react'
 import EnrichmentForm from './EnrichmentForm'
 import EnrichmentResults from './EnrichmentResults'
 import type { EnrichmentInput } from './EnrichmentForm'
 
 type EnrichmentPageProps = {
-  apiKey: string
+  customerId: string
   busy: boolean
   setBusy: (busy: boolean) => void
 }
 
 export default function EnrichmentPage({
-  apiKey,
+  customerId,
   busy,
   setBusy,
 }: EnrichmentPageProps) {
@@ -43,11 +43,10 @@ export default function EnrichmentPage({
     setResult(null)
 
     try {
-      const response = await fetch(apiPath('/enrich'), {
+      const response = await workspaceFetch(customerId, '/enrich', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-api-key': apiKey,
         },
         body: JSON.stringify(request),
         cache: 'no-store',

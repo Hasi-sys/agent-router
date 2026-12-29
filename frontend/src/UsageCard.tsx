@@ -1,4 +1,4 @@
-import { apiPath } from './api'
+import { workspaceFetch } from './session'
 import { useEffect, useState } from 'react'
 
 type CustomerUsage = {
@@ -8,11 +8,11 @@ type CustomerUsage = {
 }
 
 type UsageCardProps = {
-  apiKey: string
+  customerId: string
 }
 
 export default function UsageCard({
-  apiKey,
+  customerId,
 }: UsageCardProps) {
   const [usage, setUsage] =
     useState<CustomerUsage | null>(null)
@@ -26,10 +26,7 @@ export default function UsageCard({
 
     async function loadUsage() {
       try {
-        const response = await fetch(apiPath('/usage'), {
-          headers: {
-            'x-api-key': apiKey,
-          },
+        const response = await workspaceFetch(customerId, '/usage', {
           cache: 'no-store',
           redirect: 'error',
           signal: controller.signal,
@@ -90,7 +87,7 @@ export default function UsageCard({
     void loadUsage()
 
     return () => controller.abort()
-  }, [apiKey, refreshVersion])
+  }, [customerId, refreshVersion])
 
   function refreshUsage() {
     setLoading(true)

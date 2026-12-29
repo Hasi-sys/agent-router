@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { logout, restoreSession } from './session'
 import Login from './Login'
 import DashboardMetrics from './DashboardMetrics'
 import UsageCard from './UsageCard'
@@ -31,17 +32,146 @@ function App() {
     customer: CustomerIdentity
   } | null>(null)
 
-  function handleLogout() {
-    if (enrichmentBusy) return
+  const [checkingSession, setCheckingSession] = useState(true)
+  const [restoreError, setRestoreError] = useState(false)
+  const [signingOut, setSigningOut] = useState(false)
+  const [logoutError, setLogoutError] = useState('')
+  const [sessionMessage, setSessionMessage] = useState('')
 
-    setSession(null)
-    setActivePage('Overview')
+  useEffect(() => {
+    const controller = new AbortController()
+
+    async function checkSession() {
+      try {
+        const customer = await restoreSession(controller.signal)
+
+        if (controller.signal.aborted) return
+
+        if (customer) {
+          setSession({ apiKey: '', customer })
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setRestoreError(true)
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setCheckingSession(false)
+        }
+      }
+    }
+
+    void checkSession()
+
+    return () => controller.abort()
+  }, [])
+
+  const customerId = session?.customer.customer_id
+
+  useEffect(() => {
+    function handleInvalidSession(event: Event) {
+      const detail = (
+        event as CustomEvent<{
+          customerId: string
+          status: number
+        }>
+      ).detail
+
+      if (!customerId || detail?.customerId !== customerId) {
+        return
+      }
+
+      setSession(null)
+      setActivePage('Overview')
+      setEnrichmentBusy(false)
+      setLogoutError('')
+
+      setSessionMessage(
+        detail.status === 409
+          ? 'Your workspace changed. Please sign in again.'
+          : 'Your session has expired. Please sign in again.'
+      )
+    }
+
+    window.addEventListener(
+      'workspace-invalid',
+      handleInvalidSession
+    )
+
+    return () => {
+      window.removeEventListener(
+        'workspace-invalid',
+        handleInvalidSession
+      )
+    }
+  }, [customerId])
+
+  async function handleLogout() {
+    if (enrichmentBusy || signingOut) return
+
+    setSigningOut(true)
+    setLogoutError('')
+
+    try {
+      await logout()
+      setSession(null)
+      setSessionMessage('')
+      setActivePage('Overview')
+    } catch {
+      setLogoutError(
+        'Sign-out could not be confirmed. Please try again.'
+      )
+    } finally {
+      setSigningOut(false)
+    }
+  }
+
+  if (checkingSession || signingOut) {
+    return (
+      <div className="login-page">
+        <section className="login-card">
+          <div className="login-brand">
+            <h1>Agent Router</h1>
+          </div>
+          <p role="status">
+            {signingOut
+              ? 'Signing out...'
+              : 'Restoring your workspace...'}
+          </p>
+        </section>
+      </div>
+    )
+  }
+
+  if (restoreError) {
+    return (
+      <div className="login-page">
+        <section className="login-card">
+          <div className="login-brand">
+            <h1>Agent Router</h1>
+          </div>
+          <p role="alert">
+            Unable to restore your workspace.
+            Please check your connection and try again.
+          </p>
+          <button
+            className="login-button"
+            onClick={() => window.location.reload()}
+          >
+            Try again
+          </button>
+        </section>
+      </div>
+    )
   }
 
   if (!session) {
     return (
       <Login
+        notice={sessionMessage}
         onLogin={(apiKey, customer) => {
+          setSessionMessage('')
+          setLogoutError('')
           setSession({ apiKey, customer })
         }}
       />
@@ -102,6 +232,11 @@ function App() {
         </header>
 
         <section className="page-content">
+          {logoutError && (
+            <div className="login-error" role="alert">
+              {logoutError}
+            </div>
+          )}
           {activePage === 'Overview' ? (
             <>
               <h2>Welcome to Agent Router</h2>
@@ -110,20 +245,20 @@ function App() {
                 Optimize performance.
               </p>
 
-              <DashboardMetrics apiKey={session.apiKey} />
-              <UsageCard apiKey={session.apiKey} />
+              <DashboardMetrics customerId={session.customer.customer_id} />
+              <UsageCard customerId={session.customer.customer_id} />
             </>
 
             ) : activePage === 'Enrichment' ? (
               <EnrichmentPage
-                apiKey={session.apiKey}
+                customerId={session.customer.customer_id}
                 busy={enrichmentBusy}
                 setBusy={setEnrichmentBusy}
               />
             ) : activePage === 'Request History' ? (
-              <RequestHistory apiKey={session.apiKey} />
+              <RequestHistory customerId={session.customer.customer_id} />
             ) : activePage === 'Analytics' ? (
-              <AnalyticsPage apiKey={session.apiKey} />
+              <AnalyticsPage customerId={session.customer.customer_id} />
             ) : activePage === 'Settings' ? (
               <SettingsPage
                 apiKey={session.apiKey}

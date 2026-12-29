@@ -30,6 +30,7 @@ from typing import Literal
 from threading import Lock
 from contextlib import asynccontextmanager, closing
 from database import get_sqlite_connection, ensure_request_columns
+from browser_auth import install_browser_auth
 from postgres_database import (
     create_postgres_customer,
     create_postgres_early_access_lead,
@@ -645,6 +646,9 @@ if DB_ENGINE == "sqlite":
     conn.commit()
 
     ensure_request_columns(conn)
+    from sqlite_sessions import ensure_session_schema
+
+    ensure_session_schema(conn)
 
     request_columns = {
         row[1]
@@ -1665,8 +1669,31 @@ def admin_rotate_customer_key(
         conn.rollback()
         raise
 
+
+def dashboard_auth(
+    request: Request,
+    response: Response,
+    x_api_key: str = Header(None),
+):
+    """Authenticate dashboard sessions or existing API key clients."""
+    if x_api_key is not None or 'x-agent-router' not in request.headers:
+        return verify_api_key(x_api_key)
+
+    auth = verify_browser_session(request)
+
+    if request.headers.get('x-workspace-customer') != auth['customer_id']:
+        raise HTTPException(
+            status_code=409,
+            detail='Workspace changed. Reload to continue.',
+        )
+
+    response.headers['Cache-Control'] = 'no-store'
+
+    return auth
+
+
 @app.post("/enrich")
-def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
+def enrich(request: EnrichmentRequest, auth: dict = Depends(dashboard_auth)):
 
     request_id = str(uuid.uuid4())
 
@@ -2124,7 +2151,7 @@ def enrich(request: EnrichmentRequest, auth: dict = Depends(verify_api_key)):
 )
 def get_requests(
     limit: int = Query(10, ge=1, le=100),
-    auth: dict = Depends(verify_api_key),
+    auth: dict = Depends(dashboard_auth),
 ):
 
     if DB_ENGINE == "postgres":
@@ -2192,7 +2219,7 @@ def get_requests(
 @app.get("/requests/{request_id}")
 def get_request(
     request_id: str,
-    auth: dict = Depends(verify_api_key),
+    auth: dict = Depends(dashboard_auth),
 ):
 
     if DB_ENGINE == "postgres":
@@ -2420,6 +2447,24 @@ def version():
         "stage": "MVP"
     }
 
+
+def get_browser_session_connection():
+    if DB_ENGINE == 'postgres':
+        return get_postgres_connection()
+
+    return get_sqlite_connection(DB_PATH)
+
+
+verify_browser_session = install_browser_auth(
+    app,
+    APP_ENV,
+    get_browser_session_connection,
+    verify_api_key,
+    hash_api_key,
+    enforce_customer_rate_limit,
+)
+
+
 @app.get("/auth/me")
 def get_customer_identity(
     response: Response,
@@ -2442,7 +2487,7 @@ def get_customer_identity(
 @app.get("/usage")
 def get_usage(
     response: Response,
-    auth: dict = Depends(verify_api_key),
+    auth: dict = Depends(dashboard_auth),
 ):
     if auth["type"] != "customer":
         raise HTTPException(
@@ -2470,7 +2515,7 @@ def config(_ = Depends(verify_api_key)):
         "pdl_configured": bool(PDL_API_KEY)
     }
 @app.get("/stats")
-def get_stats(auth: dict = Depends(verify_api_key)):
+def get_stats(auth: dict = Depends(dashboard_auth)):
     if DB_ENGINE == "postgres":
         with get_postgres_connection() as pg_conn:
             return get_postgres_stats(

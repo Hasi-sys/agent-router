@@ -1,4 +1,4 @@
-import { apiPath } from './api'
+import { login } from './session'
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 
@@ -9,13 +9,14 @@ export type CustomerIdentity = {
 }
 
 type LoginProps = {
+  notice?: string
   onLogin: (
     apiKey: string,
     customer: CustomerIdentity
   ) => void
 }
 
-export default function Login({ onLogin }: LoginProps) {
+export default function Login({ onLogin, notice }: LoginProps) {
   const [apiKey, setApiKey] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -37,50 +38,16 @@ export default function Login({ onLogin }: LoginProps) {
     setLoading(true)
 
     try {
-      const response = await fetch(apiPath('/auth/me'), {
-        method: 'GET',
-        headers: {
-          'x-api-key': key,
-        },
-        cache: 'no-store',
-        redirect: 'error',
-      })
-
-      if (response.status === 401) {
-        setError('Invalid or inactive customer API key.')
-        return
-      }
-
-      if (response.status === 403) {
-        setError('A customer API key is required.')
-        return
-      }
-
-      if (response.status === 429) {
-        setError('Too many requests. Please try again later.')
-        return
-      }
-
-      if (!response.ok) {
-        setError('Authentication service is unavailable.')
-        return
-      }
-
-      const customer: CustomerIdentity = await response.json()
-
-      if (
-        typeof customer.customer_id !== 'string' ||
-        typeof customer.name !== 'string' ||
-        typeof customer.monthly_limit !== 'number'
-      ) {
-        setError('Invalid authentication response.')
-        return
-      }
+      const customer = await login(key)
 
       setApiKey('')
       onLogin(key, customer)
-    } catch {
-      setError('Unable to connect to Agent Router.')
+    } catch (error) {
+      setError(
+        error instanceof Error && !(error instanceof TypeError)
+          ? error.message
+          : 'Unable to connect to Agent Router.'
+      )
     } finally {
       setLoading(false)
     }
@@ -96,6 +63,12 @@ export default function Login({ onLogin }: LoginProps) {
 
         <h2>Welcome back</h2>
         <p>Sign in to your customer workspace.</p>
+
+        {notice && (
+          <div className="login-error" role="status">
+            {notice}
+          </div>
+        )}
 
         <form onSubmit={handleLogin}>
           <label htmlFor="api-key">

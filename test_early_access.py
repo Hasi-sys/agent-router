@@ -21,7 +21,7 @@ def reset_early_access_rate_records(monkeypatch):
 
 
 @pytest.fixture
-def lead_connection():
+def lead_connection(request):
     if os.getenv("RUN_POSTGRES_INTEGRATION") != "1":
         pytest.skip("PostgreSQL integration not enabled")
 
@@ -47,7 +47,34 @@ def lead_connection():
             pytest.fail("Incorrect integration database")
 
         with connection.transaction(force_rollback=True):
-            yield connection
+            if 'sample_early_access_leads' not in request.fixturenames:
+                yield connection
+                return
+
+            connection.execute(
+                'CREATE TEMP TABLE early_access_leads '
+                '(LIKE public.early_access_leads INCLUDING ALL) '
+                'ON COMMIT DROP'
+            )
+
+            class IsolatedLeads:
+                """Route sample lead queries to a temporary table."""
+
+                def transaction(self, *args, **kwargs):
+                    return connection.transaction(*args, **kwargs)
+
+                def execute(self, sql, *args, **kwargs):
+                    if not isinstance(sql, str):
+                        raise TypeError('Expected SQL text')
+
+                    sql = sql.replace(
+                        'public.early_access_leads',
+                        'pg_temp.early_access_leads',
+                    )
+
+                    return connection.execute(sql, *args, **kwargs)
+
+            yield IsolatedLeads()
 
 
 def insert_lead(connection, **overrides):
