@@ -1,0 +1,96 @@
+.result-card .ar-contacts {
+  container-type: inline-size;
+  min-width: 0;
+  color: #475569;
+  font-size: .875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ar-contacts .ar-toolbar, .ar-person-head, .ar-email, .ar-foot, .ar-confidence {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .55rem;
+}
+.ar-contacts .ar-toolbar h3 { margin: 0; color: #172b49; }
+.ar-contacts button {
+  padding: .5rem .75rem;
+  border: 1px solid #cbd9ed;
+  background: white;
+  color: #174dad;
+  font: inherit;
+  font-weight: 600;
+  border-radius: .5rem;
+  cursor: pointer;
+}
+.ar-contacts button:hover { background: #edf4ff; }
+.ar-contacts .ar-toolbar button {
+  margin-left: auto;
+  background: #1957bf;
+  border-color: #1957bf;
+  color: white;
+}
+.ar-contacts .ar-toolbar button:hover { background: #103e93; }
+.ar-contacts :focus-visible { outline: 3px solid #5085de; outline-offset: 3px; }
+.ar-contacts ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+  gap: .9rem;
+  padding: 0;
+  margin: 1rem 0 0;
+  list-style: none;
+}
+.ar-person {
+  min-width: 0;
+  padding: 1rem;
+  background: white;
+  border: 1px solid #dce5f1;
+  border-radius: .875rem;
+  box-shadow: 0 2px 5px #183b6908;
+}
+.ar-initials {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: #e7f0ff;
+  color: #174dad;
+  width: 2.5rem;
+  height: 2.5rem;
+  font-weight: 700;
+}
+.ar-identity { flex: 1 1 7rem; min-width: 0; }
+.ar-identity strong { color: #162c4c; font-size: 1rem; }
+.ar-badge {
+  background: #f1f5f9;
+  border-radius: 2rem;
+  padding: .22rem .6rem;
+  font-size: .76rem;
+  font-weight: 600;
+}
+.ar-badge[data-valid="true"] { background: #dcf8eb; color: #086141; }
+.ar-meta { margin-top: .65rem; text-transform: capitalize; }
+.ar-email {
+  margin-top: .85rem;
+  padding: .65rem;
+  background: #f5f8fc;
+  border-radius: .6rem;
+}
+.ar-email span { color: #203d62; user-select: all; flex: 1 1 10rem; min-width: 0; }
+.ar-email button { font-size: .8rem; }
+.ar-feedback:not(:empty) { display: block; margin-top: .25rem; color: #244d8e; }
+.ar-confidence, .ar-foot { margin-top: .9rem; font-size: .81rem; }
+.ar-confidence meter { flex: 1; width: 0; min-width: 3rem; }
+.ar-foot a { color: #174dad; margin-left: auto; }
+@container (max-width: 22rem) {
+  .ar-person { padding: .75rem; }
+  .ar-contacts .ar-toolbar button, .ar-email button { width: 100%; }
+}
+
+@media (min-width: 900px) {
+  .enrichment-card.result-card {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 1100px;
+    min-width: 0;
+  }
+}

@@ -1,3 +1,6 @@
+import ContactList from './ContactList'
+import { splitResults } from './contactData'
+
 type EnrichmentResultsProps = {
   result: Record<string, unknown>
 }
@@ -78,6 +81,7 @@ export default function EnrichmentResults({
       ? (result.result as Record<string, unknown>)
       : null
 
+  const { contacts, other, hasList } = splitResults(data ?? {})
   const fallbackUsed = result.fallback_used === true
 
   return (
@@ -123,6 +127,8 @@ export default function EnrichmentResults({
         </article>
       </div>
 
+      {hasList && <ContactList contacts={contacts} />}
+
       <div className="result-section">
         <h3>Routing Information</h3>
 
@@ -160,28 +166,30 @@ export default function EnrichmentResults({
         </dl>
       </div>
 
-      <div className="result-section">
-        <h3>Enriched Data</h3>
+      {(!hasList || other.length > 0) && (
+        <div className="result-section">
+          <h3>Enriched Data</h3>
 
-        {data && Object.keys(data).length > 0 ? (
-          <div className="result-data">
-            {Object.entries(data).map(
-              ([key, value]) => (
-                <div
-                  className="result-data-item"
-                  key={key}
-                >
-                  <h4>{key.replaceAll('_', ' ')}</h4>
+          {other.length > 0 ? (
+            <div className="result-data">
+              {other.map(
+                ([key, value]) => (
+                  <div
+                    className="result-data-item"
+                    key={key}
+                  >
+                    <h4>{key.replaceAll('_', ' ')}</h4>
 
-                  <pre>{formatData(value)}</pre>
-                </div>
-              )
-            )}
-          </div>
-        ) : (
-          <p>No enrichment data returned.</p>
-        )}
-      </div>
+                    <pre>{formatData(value)}</pre>
+                  </div>
+                )
+              )}
+            </div>
+          ) : (
+            <p>No enrichment data returned.</p>
+          )}
+        </div>
+      )}
 
       <details className="result-raw">
         <summary>View full API response</summary>
